@@ -95,9 +95,9 @@ describe('every verdict is recorded on chain', () => {
   it('records the tag as the ruleset version', async () => {
     const { writes, writer } = fakeRegistry()
     const result = await runCheck(request(), mandate, checkDeps(account, undefined, { registry: writer }))
-    expect(writes[0]?.tag).toBe('REASON-R0')
-    expect(result.receipt.registry?.tag).toBe('REASON-R0')
-    expect(result.receipt.ruleset).toBe('REASON-R0')
+    expect(writes[0]?.tag).toBe('REASON-R1')
+    expect(result.receipt.registry?.tag).toBe('REASON-R1')
+    expect(result.receipt.ruleset).toBe('REASON-R1')
   })
 
   it('leaves the signed verdict untouched: the registry record is outside receiptHash', async () => {
@@ -115,6 +115,8 @@ describe('every verdict is recorded on chain', () => {
         outcome: result.signed.outcome,
         checkedAtBlock: result.signed.checkedAtBlock,
         receiptHash: result.signed.receiptHash,
+        tally: result.signed.tally,
+        premisesHash: result.signed.premisesHash,
       },
       signature: result.signed.signature,
     })

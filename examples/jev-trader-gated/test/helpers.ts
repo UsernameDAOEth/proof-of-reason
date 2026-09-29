@@ -179,6 +179,8 @@ export function makeValidator(kuru: FakeKuru, options: ValidatorOptions = {}) {
       outcome,
       checkedAtBlock,
       receiptHash: hash,
+      tally: receipt.verdict.tally,
+      premisesHash: receipt.verdict.premisesHash,
     })
     return {
       mandateId: body.mandateId,
@@ -190,6 +192,9 @@ export function makeValidator(kuru: FakeKuru, options: ValidatorOptions = {}) {
         outcome,
         checkedAtBlock: checkedAtBlock.toString(),
         receiptHash: hash,
+        tally: receipt.verdict.tally,
+        premisesHash: receipt.verdict.premisesHash,
+        premises: receipt.premises.map((p) => ({ subject: p.subject, kind: p.kind, lo: p.lo.toString(), hi: p.hi.toString() })),
         validator: validatorAccount.address,
         signature,
       },

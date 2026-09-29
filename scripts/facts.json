@@ -1,0 +1,68 @@
+{
+  "_source": "The chain facts, in one place. README.md's Live on Monad table is generated from this file by scripts/gen-readme.ts, and site/public/index.html is held against it by scripts/test/readme.test.ts, so the page and the README cannot drift apart. Every address here was read on chain before first publication (docs/SITE.md). The first receipt is held against vid/receipts/pass.json, the document the API actually serves.",
+  "repo": "https://github.com/UsernameDAOEth/proof-of-reason",
+  "chain": {
+    "name": "Monad mainnet",
+    "id": 143,
+    "caip2": "eip155:143",
+    "explorer": "https://monadvision.com"
+  },
+  "contracts": [
+    {
+      "what": "Vault",
+      "address": "0x28900B0B2DDA5d2d61cDF17BE8b7091206a04Bf9"
+    },
+    {
+      "what": "Gate",
+      "address": "0x8fF582f268aB8E2148B548Aa061c5273bC383120"
+    },
+    {
+      "what": "Validation registry",
+      "address": "0x8e2b835d43bB93cE46CcA9994f41596dB162007C"
+    },
+    {
+      "what": "Validator",
+      "address": "0xEC37691732204714DDfd024B67F1B7abfcF3FC9E"
+    },
+    {
+      "what": "Identity registry",
+      "address": "0x8004A169FB4a3325136EB29fA0ceB6D2e539a432"
+    }
+  ],
+  "agents": {
+    "validator": "10259",
+    "demo": "10258"
+  },
+  "api": {
+    "url": "https://api.proofofreason.com",
+    "terms": "x402, 0.10 USDC per check, exact scheme"
+  },
+  "firstReceipt": {
+    "date": "25 Sep 2026",
+    "outcome": "PASS",
+    "block": "107991649",
+    "intentHash": "0x45ab90694af77667d82c0b3047611c4ac707b3e3f94cda5cd67aad63735298e3",
+    "receiptHash": "0x3cb1764a104bc52f1db95b9f6572de13d3a352ee5ec4213a2050e64a454b1ea7",
+    "registryTx": "0x4eb4422544c1120c5133653d06469ab7ef44574eeaf0ecd4bcf1134311740240",
+    "executionTx": "0xfcc50dadc9635a268ab55c5065ad7d4226b4d222180280e604f6834d72e6d3af",
+    "executionDelay": "eleven seconds",
+    "_executionDelay": "Wall clock from the check returning to the move landing, as the page states it in plain words. The developer section states the same gap in chain time: 11 blocks, 3.3 seconds at a 0.30 s block time. Both describe the same event. If only one is right, fix it here and in the Why Monad paragraph together."
+  },
+  "prereg": {
+    "sha256": "5f6a494f937dc6fc915ae154fe347728aea5816c08523204bb73dedf02c7c2d4",
+    "gates": [
+      {
+        "date": "13 Oct",
+        "what": "first read"
+      },
+      {
+        "date": "3 Nov",
+        "what": "second read"
+      },
+      {
+        "date": "15 Dec",
+        "what": "fit gate"
+      }
+    ]
+  }
+}

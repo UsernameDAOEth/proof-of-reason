@@ -36,6 +36,45 @@ const FIRST = {
 const receiptPath = join(siteDir, '..', 'vid', 'receipts', 'pass.json')
 const hasReceipt = existsSync(receiptPath)
 
+/** Everything above this heading is written for someone who does not work in this field. */
+const DEVELOPER_LINE = '<h2>For developers</h2>'
+
+/**
+ * Jargon the plain half may not use. Each of these has a plain replacement in use above the line:
+ * validator to "the check", mandate to "the rules the owner set", registry to "the filing on the
+ * chain", verdict to "yes" and "no", premise to "reason", vault to "pool".
+ */
+const JARGON = [
+  'validator',
+  'allocator',
+  'mandate',
+  'registry',
+  'receipt hash',
+  'premise',
+  'verdict',
+  'ERC-8004',
+  'x402',
+  'Morpho',
+  'vault',
+  'calldata',
+  'EIP-712',
+]
+
+/** The two terms in JARGON that this page has never used, above the line or below it. */
+const NEVER_ON_THIS_PAGE = ['receipt hash', 'EIP-712']
+
+/** The body above the divider, and the same again with the tags taken out. */
+function plainHalf(): { markup: string; text: string } {
+  const start = html.indexOf('<body>')
+  const end = html.indexOf(DEVELOPER_LINE)
+  const markup = html.slice(start, end)
+  const text = markup.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
+  return { markup, text }
+}
+
+/** The documented body limit in docs/SITE.md, which this suite holds the page to. */
+const BODY_LIMIT = 15000
+
 /** The token block copied from https://djzs.ai/style.css. */
 const TOKENS = {
   canvas: '#0A0A0A',
@@ -104,7 +143,7 @@ describe('every fact is on the page, verbatim', () => {
   })
 
   it('states who it is for, and that the validator is not paid to say yes', () => {
-    expect(html).toContain('<h2>Who it is for</h2>')
+    expect(html).toContain('<h2>Who it is for and what it costs</h2>')
     expect(html).toContain('For principals who have to answer for an automated allocator:')
     expect(html).toContain('vault curators evidencing reallocations to depositors')
     expect(html).toContain('insurers pricing an AI-allocated vault')
@@ -238,13 +277,23 @@ describe('every fact is on the page, verbatim', () => {
     // Heading markup, not bare text: "Live on Monad" also appears in the meta description.
     const order = [
       '<h1>Proof of Reason</h1>',
-      '<h2>Who it is for</h2>',
+      '<h2>What it is</h2>',
+      '<h2>Why a manager wants it</h2>',
+      '<h2>Why a customer or an insurer wants it</h2>',
+      '<h2>What it checks, every time</h2>',
+      '<h2>What it does not do</h2>',
+      '<h2>The first check, 25 September 2026</h2>',
+      '<h2>What this would have caught</h2>',
+      '<h2>Anyone can build the check. Nobody can be their own witness.</h2>',
+      '<h2>Who it is for and what it costs</h2>',
+      '<h2>Pre-registered, before any code</h2>',
+      '<h2>Contact</h2>',
+      DEVELOPER_LINE,
       '<h2>Doctrine</h2>',
       '<h2>How it works</h2>',
       '<h2>What it catches</h2>',
       '<h2>Live on Monad</h2>',
       '<h2>Why Monad</h2>',
-      '<h2>Pre-registered, before any code</h2>',
       '<h2>Record</h2>',
       '<h2>Known limits</h2>',
       'Running an allocator? Write a mandate with us:',
@@ -252,6 +301,96 @@ describe('every fact is on the page, verbatim', () => {
     ].map((marker) => html.indexOf(marker))
     expect(order.every((index) => index >= 0)).toBe(true)
     expect([...order].sort((a, b) => a - b)).toEqual(order)
+  })
+})
+
+describe('plain words above the line', () => {
+  it('divides the page once, and the plain half comes first', () => {
+    expect((html.match(new RegExp(DEVELOPER_LINE, 'g')) ?? []).length).toBe(1)
+    expect(html.indexOf(DEVELOPER_LINE)).toBeGreaterThan(html.indexOf('<h1>Proof of Reason</h1>'))
+    expect(html.indexOf(DEVELOPER_LINE)).toBeLessThan(html.indexOf('<h2>Doctrine</h2>'))
+  })
+
+  it('uses none of the jargon above it, in the text or in the markup', () => {
+    const { markup, text } = plainHalf()
+    expect(text.length).toBeGreaterThan(1000)
+    for (const word of JARGON) {
+      expect(text.toLowerCase(), `"${word}" in the plain text`).not.toContain(word.toLowerCase())
+      expect(markup.toLowerCase(), `"${word}" in the plain markup`).not.toContain(word.toLowerCase())
+    }
+  })
+
+  it('still names the jargon below it, so nothing was lost by avoiding it', () => {
+    const developerHalf = html.slice(html.indexOf(DEVELOPER_LINE))
+    // Eleven of the thirteen are terms this page really does use: they moved below the line, they
+    // did not go away. The other two this page has never used in either half, so requiring them
+    // below would be requiring something that was never here. Both live in README.md instead,
+    // where the verify steps need them.
+    for (const word of JARGON.filter((w) => !NEVER_ON_THIS_PAGE.includes(w))) {
+      expect(developerHalf.toLowerCase(), word).toContain(word.toLowerCase())
+    }
+    for (const word of NEVER_ON_THIS_PAGE) {
+      expect(html.toLowerCase(), word).not.toContain(word.toLowerCase())
+    }
+  })
+
+  it('leads with the subtitle, not the developer line', () => {
+    expect(html).toContain('Reserves prove the money is there. Reason proves why it moved.')
+    expect(html).toContain(
+      '<meta name="description" content="Reserves prove the money is there. Reason proves why it moved. Live on Monad mainnet.">',
+    )
+  })
+
+  it('carries each plain block, word for word', () => {
+    const { text } = plainHalf()
+    const blocks = [
+      'Some companies manage other people\'s money in shared pools, and they are starting to let AI decide where that money goes.',
+      'Because AI gets things wrong, gets tricked, and cannot be cross-examined.',
+      'A bank publishes proof that deposits exist. This proves why deposits moved.',
+      'Three yeses, the money moves. One no, it does not, and the refusal is on the record too.',
+      'It does not judge whether the move was a good idea.',
+      'Our own test AI asked to move 5 dollars between two lending markets.',
+      'This was our own AI and does not count as a customer.',
+      'Usual, Moonwell, Stream, Resolv.',
+      'In the Resolv case the typed-in price was 1.13, the market said about 0.63, and over 10 million dollars of bad debt followed.',
+      'In May 2026 an AI wallet was tricked by a hidden instruction into handing over 174 thousand dollars; most of it was later returned.',
+      'Anyone can build the check. Nobody can be their own witness.',
+      'The check earns the same whether the answer is yes or no, so it is never paid to say yes.',
+      'Managing pooled money with an AI? Write to dj@proofofreason.com',
+    ]
+    for (const block of blocks) expect(text, block).toContain(block)
+    expect(plainHalf().markup).toContain('<a href="mailto:dj@proofofreason.com">')
+  })
+
+  it('cites all four sources for the four pools, and the file that holds the figures', () => {
+    for (const host of ['kucoin.com', 'thedefiant.io', 'theblockbeats.news', 'ambcrypto.com']) {
+      expect(html, host).toContain(host)
+    }
+    expect(html).toContain('docs/SOURCES.md')
+    expect(existsSync(join(siteDir, '..', 'docs', 'SOURCES.md'))).toBe(true)
+  })
+})
+
+describe('the pre-registration block quotes the file it names', () => {
+  const prereg = readFileSync(join(siteDir, '..', 'docs', 'PREREG.md'), 'utf8')
+
+  it('quotes the terms verbatim from docs/PREREG.md', () => {
+    const terms = 'Results publish at each gate date whichever way they fall, including a kill.'
+    expect(prereg, 'the quoted terms are no longer in PREREG.md').toContain(terms)
+    expect(html, 'the page no longer quotes them').toContain(terms)
+  })
+
+  it('states the same three gate dates the file sets', () => {
+    const gates = prereg.slice(prereg.indexOf('## Gates'), prereg.indexOf('## Counting rules'))
+    const iso = [...gates.matchAll(/^(\d{4}-\d{2}-\d{2}):/gm)].map((m) => m[1]!)
+    expect(iso).toEqual(['2026-10-13', '2026-11-03', '2026-12-15'])
+    for (const onPage of ['13 Oct 2026', '3 Nov 2026', '15 Dec 2026']) {
+      expect(html, onPage).toContain(onPage)
+    }
+  })
+
+  it('carries the hash of the file it quotes', () => {
+    expect(html).toContain(PREREG_SHA256)
   })
 })
 
@@ -300,7 +439,7 @@ describe('brand law', () => {
 describe('readable with CSS disabled', () => {
   it('is one document outline, not a layout', () => {
     expect((html.match(/<h1\b/g) ?? []).length).toBe(1)
-    expect((html.match(/<h2\b/g) ?? []).length).toBe(9)
+    expect((html.match(/<h2\b/g) ?? []).length).toBe(19)
     // The table is a table, with headers a screen reader can use.
     expect(html).toContain('<caption>')
     expect(html).toContain('<thead>')
@@ -321,6 +460,13 @@ describe('readable with CSS disabled', () => {
 })
 
 describe('weight', () => {
+  it('keeps index.html under the body limit docs/SITE.md documents', () => {
+    const size = statSync(join(publicDir, 'index.html')).size
+    expect(size, `index.html is ${size} bytes`).toBeLessThan(BODY_LIMIT)
+    // The number in the doc and the number here are the same number, on purpose.
+    expect(siteDoc, 'docs/SITE.md documents a different limit').toContain(`under ${BODY_LIMIT}`)
+  })
+
   it('serves the whole site in well under 30 KB', () => {
     const files = allFiles(publicDir)
     const total = files.reduce((sum, file) => sum + statSync(file).size, 0)

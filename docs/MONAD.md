@@ -306,3 +306,121 @@ The migration is a redeploy and a config change, not a data model change:
    reproducible from the receipts the worker serves, so nothing has to be migrated to be believed.
 5. envio/config.yaml gets the new address and start block. envio/src/outcomes.ts does not change:
    100, 50 and 0 are ERC-8004's scale, not ours.
+
+## 13. On-chain re-assertion (ruleset REASON-R1, gate v2)
+
+Resolved 2026-09-27. Motivation: a gate that only checks a signature trusts the signer. Under
+REASON-R0 the validator signed a conclusion, and the gate had no way to tell a PASS the rule produced
+from a PASS the validator chose. REASON-R1 moves the two things the chain can check for itself onto
+the chain: the rule, and the premises the chain can read.
+
+### What changed in the signed Verdict
+
+Domain version 2. The EIP-712 type is now
+
+```
+Verdict(bytes32 intentHash,uint8 outcome,uint64 checkedAtBlock,bytes32 receiptHash,Tally tally,bytes32 premisesHash)
+Tally(uint8 falseCount,uint8 unverifiableCount,uint8 missingCount,uint8 mismatchCount,uint8 violationCount)
+```
+
+- `tally` is what the validator counted: FALSE claims, UNVERIFIABLE claims, missing required kinds,
+  action mismatches, mandate violations. The gate derives the outcome from it with the REASON-R0
+  rule (`VerdictRule.decide`) and reverts `OutcomeInconsistent(signed, derived)` when the signed
+  outcome differs. The rule is compiled into the gate. A validator that wanted, say, UNVERIFIABLE to
+  pass would have to deploy a new gate to do it, in public, at a new address.
+- `premisesHash` is `keccak256(abi.encode(premises))`, where each premise is one integer bound
+  `(bytes32 subject, uint8 kind, uint256 lo, uint256 hi)` the gate reads back in the block that
+  forwards the call. The agent passes the premises in calldata; the gate hashes them, so a widened
+  or dropped premise breaks the signature.
+
+Both are in the receipt (`verdict.tally`, `verdict.premisesHash`, `premises`) and inside receiptHash.
+
+### What the chain re-asserts, and what it cannot
+
+| Claim kind | Premise kind | Read at execution | Bound |
+| --- | --- | --- | --- |
+| utilization | 1 | `Morpho.market(id)`: totalBorrowAssets * 1e18 / totalSupplyAssets, 0 when supply is 0 | valuePct plus or minus (tolerancePp + slack), in WAD |
+| liquidity | 2 | `Morpho.market(id)`: totalSupplyAssets - totalBorrowAssets, 0 when borrow >= supply | lower bound minWithdrawable, no upper bound |
+| kuru_book | 3 and 4 | the venue's `bestBidAsk()`, quote per base scaled by 1e18 | claimed times one plus or minus (tolerancePp + slack) / 100 |
+
+Not re-asserted, and why: rate (the IRM read and `exp()` stay off chain), identity (a Morpho market
+id is the hash of its parameters, so identity cannot change between the check and the execution),
+vault_rate and balance (audit-only kinds), decision and position (not chain state at the venue). Those
+stay validator observations at `checkedAtBlock`, pinned, and anyone with an archive node re-runs them
+(scripts/verify-receipt.ts step 3). The receipt's `premises` list says which claims the chain checked.
+
+Two properties, both tested in contracts/test/ReasonGate.t.sol and KuruGate.t.sol:
+
+- A re-assertion can only refuse. It is an extra condition on execution, never a substitute for the
+  validator's check at the pinned block, so it adds no path to an approval. A premise outside its
+  bounds reverts `PremiseRefuted(subject, kind, observed, lo, hi)`; a kind the gate cannot read
+  reverts `PremiseKindUnsupported`; a Kuru subject other than the gate's venue reverts
+  `PremiseSubjectUnsupported`. Nothing is skipped.
+- The owner can override a WAIT. The owner cannot override the chain: `_reassert` runs after the
+  override check, so a refuted premise reverts a WAIT-with-override too.
+
+A held premise emits `PremiseHeld(intentHash, subject, kind, observed)`: the chain's own reading,
+in the execution transaction's logs, next to `Executed`.
+
+### Integer bounds from decimal claims
+
+engine/src/premises.ts derives the bounds. A percentage becomes WAD, and a price becomes its 1e18
+scaling, by parsing the number's shortest round-trip decimal rendering exactly and cutting, never
+rounding, past the last unit (`toUnits`). So 89.54 percent is exactly 895400000000000000, and a
+computed bound such as 80 - 1 - 1e-9 percent is 789999999990000000. A bound can therefore be one
+unit tighter than the float comparison in compare.ts, never looser; TOLERANCE_SLACK_PP (1e-9 pp,
+1e7 WAD units) is eight or more orders of magnitude wider than that cut. The gate's arithmetic is
+the engine's: `utilizationWad` floors, and `withdrawable` floors at 0 where the engine would report
+a negative number (a market with more borrow than supply; a floor claim is FALSE on both sides in
+that state).
+
+### Equivalence
+
+The rule exists in three places: engine/src/verdict.ts (`decide`), engine/src/tally.ts
+(`decideFromTally`), and contracts/src/VerdictRule.sol (`decide`). They are held together by
+contracts/test/fixtures/verdict-rule.json, every tally over 0..2 per count (243 rows) with the outcome
+the rule derives, generated by `node engine/scripts/gen-verdict-rule.ts`. engine/test/tally.test.ts
+fails if the file is not what the generator renders today and checks every row against
+`decideFromTally`, and it checks `tallyOf(decide(x))` derives `decide(x)`'s outcome over every input
+combination the exhaustive verdict test enumerates. contracts/test/VerdictRule.t.sol reads the same
+file and checks every row against the Solidity `decide`, plus a fuzz over the full uint8 range. The
+golden vector in engine/test/sign.test.ts and contracts/test/ReasonGate.t.sol is a v2 signature the
+engine produced and the gate accepts, with two premises re-asserted against a mock Morpho.
+
+### Gas, and what Monad changes about it
+
+Monad charges the gas limit, not the gas used (docs.monad.xyz, gas pricing). A refused `execute` pays
+its whole limit. So the demo's `execute` (scripts/demo-check.ts) calls `previewPremises` first, a
+free view that returns the same readings the gate would make, and refuses before sending if any
+premise is already refuted. Agents integrating the gate should do the same: `eth_call`
+`previewPremises`, then `eth_estimateGas` on `execute`, then send with a modest margin.
+
+Each re-asserted Morpho premise is one `market(id)` staticcall: the cold account access plus the
+market struct's storage slots, which sit on one storage page (MIP-8: the first slot read on a page
+pays the cold price and the rest of the page is warm), then arithmetic and one log. Measured figures for the v1 execute (the first receipt's transaction),
+the v2 deploy and the first v2 execute are recorded here once the v2 transactions exist, so the cost
+of re-assertion is a number and not an estimate:
+
+| Item | Value |
+| --- | --- |
+| v1 execute gas used (first receipt, tx 0xfcc50dad...) | (fill in from the explorer) |
+| Gate v2 address | (fill in from the DeployGate run, docs/DEPLOY_RUNBOOK.md step 5b) |
+| Deploy transaction | (fill in) |
+| Deploy gas used and limit set | (fill in; DeployBase.GAS_DEPLOY_GATE is an estimate until then) |
+| First REASON-R1 execute tx and gas used | (fill in) |
+| v1 gate allocator role revoked in tx | (fill in) |
+
+### Trust model, stated plainly
+
+After this change the gate trusts the validator for exactly two things: that the observations of
+non-re-asserted claims (rates above all) were read honestly at `checkedAtBlock`, and that the tally
+counts what the receipt shows. Both are checkable after the fact by anyone with an archive node,
+because the receipt pins the block and carries the claims. The gate trusts the validator for nothing
+about the rule, and for nothing about utilization, liquidity or the book at execution time.
+
+What the change does not do. The validator still sees the agent's calldata and claims before the
+chain does. A dishonest validator could trade on that. Proof of Reason's answer today is a policy,
+not a mechanism: the operator keeps no copy of non-PASS intents beyond their receipts, and never
+trades on gate inputs. That is stated on the site as a limit, not hidden. The same is true of every
+hosted pre-execution check, and a second validator, or a validator inside an enclave, is the
+mechanism that would close it.

@@ -75,7 +75,18 @@ export type PlannedOrder = {
   data: Hex
 }
 
-/** The verdict as the validator returns it on POST /check. */
+export type SignedTally = {
+  falseCount: number
+  unverifiableCount: number
+  missingCount: number
+  mismatchCount: number
+  violationCount: number
+}
+
+/** A premise as served: bigints are decimal strings. */
+export type SignedPremise = { subject: Hex; kind: number; lo: string; hi: string }
+
+/** The verdict as the validator returns it on POST /check (ruleset REASON-R1, domain version 2). */
 export type SignedVerdict = {
   domain: { name: string; version: string; chainId: number; verifyingContract: Address }
   intentHash: Hex
@@ -83,6 +94,11 @@ export type SignedVerdict = {
   outcome: 1 | 2 | 3
   checkedAtBlock: string
   receiptHash: Hex
+  /** Signed next to the outcome; the gate derives the outcome from it. */
+  tally: SignedTally
+  premisesHash: Hex
+  /** What the gate re-asserts against its venue's book at execution: the kuru_book bid and ask bounds. */
+  premises: SignedPremise[]
   validator: Address
   signature: Hex
 }
@@ -100,9 +116,10 @@ export type GateCall = {
   claimsHash: Hex
   nonce: bigint
   notAfterBlock: bigint
-  outcome: 1 | 2 | 3
-  checkedAtBlock: bigint
-  receiptHash: Hex
+  /** The Verdict struct: outcome, checkedAtBlock, receiptHash, tally. */
+  verdict: { outcome: 1 | 2 | 3; checkedAtBlock: bigint; receiptHash: Hex; tally: SignedTally }
+  /** The Premise[] the gate hashes and re-asserts, as integers. */
+  premises: { subject: Hex; kind: number; lo: bigint; hi: bigint }[]
   validatorSig: Hex
   ownerSig: Hex
 }
@@ -423,9 +440,13 @@ export async function gatedBlock(
     claimsHash: response.signed.claimsHash,
     nonce: intent.nonce,
     notAfterBlock: intent.notAfterBlock,
-    outcome: response.signed.outcome,
-    checkedAtBlock: BigInt(response.signed.checkedAtBlock),
-    receiptHash: response.signed.receiptHash,
+    verdict: {
+      outcome: response.signed.outcome,
+      checkedAtBlock: BigInt(response.signed.checkedAtBlock),
+      receiptHash: response.signed.receiptHash,
+      tally: response.signed.tally,
+    },
+    premises: response.signed.premises.map((p) => ({ subject: p.subject, kind: p.kind, lo: BigInt(p.lo), hi: BigInt(p.hi) })),
     validatorSig: response.signed.signature,
     ownerSig: '0x',
   })

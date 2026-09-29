@@ -21,6 +21,7 @@
   "include": [
     "demo-check.ts",
     "gen-registration.ts",
+    "verify-receipt.ts",
     "test"
   ],
   "exclude": [

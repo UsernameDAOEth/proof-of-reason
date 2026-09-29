@@ -43,7 +43,9 @@ abstract contract DeployBase is Script {
     string internal constant VAULT_NAME = "Proof of Reason Demo USDC";
     string internal constant VAULT_SYMBOL = "demoUSDC";
     bytes32 internal constant VAULT_SALT = keccak256("Proof of Reason demo vault v1");
-    bytes32 internal constant GATE_SALT = keccak256("Proof of Reason gate v1");
+    /// v1 (domain version 1, ruleset REASON-R0) was deployed from salt "Proof of Reason gate v1" at
+    /// 0x8fF582f268aB8E2148B548Aa061c5273bC383120. v2 (domain version 2, REASON-R1) takes a new salt.
+    bytes32 internal constant GATE_SALT = keccak256("Proof of Reason gate v2");
 
     // Explicit gas limit for every broadcast transaction. Monad charges the full gas limit, not the
     // gas used, and forge's own on-chain estimate cannot see contracts created earlier in the same
@@ -56,13 +58,16 @@ abstract contract DeployBase is Script {
     //   acceptCap         exec   181,431 (first market)       ->   250,000
     //   setSupplyQueue    exec   123,775                      ->   180,000
     //   setIsAllocator    exec    60,829                      ->   100,000
-    //   gate CREATE2      exec 1,529,194 + calldata 124,504   -> 2,050,000
+    //   gate CREATE2 v1   exec 1,529,194 + calldata 124,504   -> 2,050,000
+    //   gate CREATE2 v2   NOT YET MEASURED. The v2 gate carries VerdictRule and previewPremises, so it
+    //                     is larger than v1. Measure with `forge script -vvvv --network monad` before
+    //                     the broadcast and replace this figure; 2,700,000 is v1 plus about 30 percent.
     uint256 internal constant GAS_CREATE_VAULT = 5_100_000;
     uint256 internal constant GAS_SUBMIT_CAP = 150_000;
     uint256 internal constant GAS_ACCEPT_CAP = 250_000;
     uint256 internal constant GAS_SET_SUPPLY_QUEUE = 180_000;
     uint256 internal constant GAS_SET_IS_ALLOCATOR = 100_000;
-    uint256 internal constant GAS_DEPLOY_GATE = 2_050_000;
+    uint256 internal constant GAS_DEPLOY_GATE = 2_700_000;
 
     struct Config {
         address deployer;
@@ -140,7 +145,8 @@ abstract contract DeployBase is Script {
 
     function _gateInitCode(address vault, Config memory c) internal pure returns (bytes memory) {
         return abi.encodePacked(
-            type(ReasonGate).creationCode, abi.encode(c.gateOwner, vault, c.validator, c.agent, _gateSelectors())
+            type(ReasonGate).creationCode,
+            abi.encode(c.gateOwner, vault, MORPHO, c.validator, c.agent, _gateSelectors())
         );
     }
 

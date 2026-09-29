@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { keccak256, recoverTypedDataAddress, stringToBytes } from 'viem'
 import { receiptHash } from 'proof-of-reason-engine/receipt'
+import { premisesHash } from 'proof-of-reason-engine/premises'
 import { verdictTypes } from 'proof-of-reason-engine/sign'
+import { decideFromTally } from 'proof-of-reason-engine/tally'
 import { CheckRequestV0 } from '../src/body.ts'
 import { HttpError, runCheck } from '../src/check.ts'
 import { CHECK_LAG_BLOCKS } from '../src/config.ts'
@@ -26,7 +28,7 @@ describe('runCheck', () => {
     // receiptHash covers every key of the stored receipt except `registry`, which is written after
     // the signature (docs/MONAD.md section 12).
     expect(result.signed.receiptHash).toBe(sealHashOf(result.receiptJson))
-    expect(result.signed.domain).toEqual({ name: 'Proof of Reason', version: '1', chainId: 143, verifyingContract: GATE })
+    expect(result.signed.domain).toEqual({ name: 'Proof of Reason', version: '2', chainId: 143, verifyingContract: GATE })
     const recovered = await recoverTypedDataAddress({
       domain: result.signed.domain,
       types: verdictTypes,
@@ -36,11 +38,50 @@ describe('runCheck', () => {
         outcome: result.signed.outcome,
         checkedAtBlock: result.signed.checkedAtBlock,
         receiptHash: result.signed.receiptHash,
+        tally: result.signed.tally,
+        premisesHash: result.signed.premisesHash,
       },
       signature: result.signed.signature,
     })
     expect(recovered).toBe(account.address)
     expect(result.signed.validator).toBe(account.address)
+  })
+
+  it('REASON-R1: the signed tally derives the outcome, and the premises are the chain-checkable claims', async () => {
+    const result = await runCheck(request(), mandate, checkDeps(account))
+    expect(result.signed.tally).toEqual({
+      falseCount: 0,
+      unverifiableCount: 0,
+      missingCount: 0,
+      mismatchCount: 0,
+      violationCount: 0,
+    })
+    expect(result.signed.tally).toEqual(result.receipt.verdict.tally)
+    // The demo mandate carries a rate claim and a liquidity floor: only the floor is a premise.
+    expect(result.signed.premises).toEqual(result.receipt.premises)
+    expect(result.signed.premises.map((p) => p.kind)).toEqual([2])
+    expect(result.signed.premises[0]).toMatchObject({ subject: MARKET_A, lo: 4_000_000n })
+    expect(result.signed.premisesHash).toBe(premisesHash(result.signed.premises))
+    expect(result.signed.premisesHash).toBe(result.receipt.verdict.premisesHash)
+    // The tally and the premises are inside the sealed receipt the registry points at.
+    expect(result.receiptJson).toContain('"premisesHash":"' + result.signed.premisesHash + '"')
+    expect(result.receiptJson).toContain('"tally":{')
+  })
+
+  it('REASON-R1: a FAIL tally counts the FALSE claim and a WAIT tally counts the missing kind', async () => {
+    const body = checkBody()
+    const fail = await runCheck(
+      request({ claims: [{ ...body.claims[0]!, valuePct: 7.5 }, body.claims[1]!] }),
+      mandate,
+      checkDeps(account),
+    )
+    expect(fail.signed.tally).toMatchObject({ falseCount: 1, missingCount: 0 })
+    expect(decideFromTally(fail.signed.tally)).toBe('FAIL')
+    const wait = await runCheck(request({ claims: [body.claims[0]!] }), mandate, checkDeps(account))
+    expect(wait.signed.tally).toMatchObject({ falseCount: 0, missingCount: 1 })
+    expect(decideFromTally(wait.signed.tally)).toBe('WAIT')
+    expect(wait.signed.premises).toEqual([])
+    expect(wait.signed.premisesHash).toBe(premisesHash([]))
   })
 
   it('FAIL: a stale rate premise is still signed, with outcome 3 and the failing item', async () => {
