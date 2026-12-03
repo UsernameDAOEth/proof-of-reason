@@ -410,6 +410,65 @@ of re-assertion is a number and not an estimate:
 | First REASON-R1 execute tx and gas used | (fill in) |
 | v1 gate allocator role revoked in tx | (fill in) |
 
+### Who the validator can be
+
+Added 2026-12-03. The v1 gate checks the validator with `ECDSA.recover`, and so did gate v2 as first
+written: the validator had to be one secp256k1 key, and any other way of attesting a verdict meant a
+new gate. Gate v2 now tells a key from a contract the way OpenZeppelin's `SignatureChecker` does
+(5.7.0 as vendored), which is also how the owner's override is checked:
+
+- `validator` has no code: ECDSA, exactly as before. Same errors, same golden vector, and the hosted
+  validator signs as it does today.
+- `validator` has code: the gate asks it through ERC-1271, `isValidSignature(digest, validatorSig)`,
+  and ECDSA is never run against that address. The gate names no signature scheme for a contract
+  validator. That contract decides what its attestation is: one key it can rotate, several signers,
+  another curve, or approvals its members record in their own transactions, in which case
+  `validatorSig` is empty.
+
+The digest is the same EIP-712 Verdict hash under this gate's domain, so whatever the contract
+accepts binds the intent, the outcome, the block, the receipt hash, the tally and the premises, for
+this gate on this chain. Every later step still runs: a contract validator can refuse, and it cannot
+approve past the rule, the age window or a refuted premise. `InvalidValidatorSignature(recovered)`
+carries address(0) when a contract validator did not accept.
+
+Tested in contracts/test/ReasonGate.t.sol and KuruGate.t.sol, against the doubles in
+contracts/test/mocks/MockValidators.sol. Those are test code, not validators to deploy.
+
+- A contract wrapping one key: its signature executes, the former validator key is refused, and the
+  contract rotates its key without a call to the gate.
+- A 2-of-3 contract whose members approve the digest in their own transactions: the gate executes on
+  an empty `validatorSig`, an approval of one verdict does not carry to another, and a quorum cannot
+  approve what the gate refuses (a FAIL, an outcome the tally does not derive, a refuted premise, a
+  verdict past its age).
+- An address with code is never checked with ECDSA, even when the signature recovers to it. That
+  includes an EOA that delegates its code under EIP-7702: the gate asks the delegate. So the
+  validator key must not delegate to code that does not answer ERC-1271 for it, or every verdict is
+  refused until the delegation is cleared or the owner sets another validator. The same holds for
+  the owner key and its WAIT override.
+- A contract that refuses, reverts or cannot answer is a refusal.
+
+Why now. Monad's draft "Flexible and Upgradeable Account Authentication" (Monad Research Forum, MIPs
+category, 21 Aug 2026, status Draft, no MIP number when read on 2026-12-03,
+https://forum.monad.xyz/t/flexible-and-upgradeable-account-authentication/526) keeps an account's
+address fixed while its authenticators are added, removed, rotated or upgraded. In the thread, on
+25 Aug 2026, one of its authors says the plan is for the protocol to expose an authentication API to
+contracts, and for contracts to use it instead of hard-coding a scheme. A gate that hard-codes ECDSA
+for its validator would need a redeploy to follow that. A gate that asks the validator's contract
+does not: the contract adopts what the protocol offers and the gate stays where it is.
+
+What this does not do:
+
+- It does not make the gate post-quantum. The hosted validator is still one secp256k1 key, and the
+  agent still sends an ordinary transaction. It removes the gate as the reason a different
+  attestation would need a redeploy.
+- It does not add a second validator. Until a validator contract is deployed and the owner calls
+  `setValidator`, the validator is the same single key, and the known limit on the site stays as
+  written.
+- It does not settle the registry. The validation registry records `msg.sender` as the validator
+  (section 12), so a validator contract has to file its own responses for the registry and the gate
+  to name one address. scripts/verify-receipt.ts compares the registry's validator with one address,
+  and its `--sig` step recovers an ECDSA signer. Both need the contract's rules once there is one.
+
 ### Trust model, stated plainly
 
 After this change the gate trusts the validator for exactly two things: that the observations of

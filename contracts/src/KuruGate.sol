@@ -104,6 +104,8 @@ contract KuruGate is Ownable2Step, EIP712, ReentrancyGuard {
     error SelectorBlocked(bytes4 selector);
     error NonceUsed(uint256 nonce);
     error IntentExpired(uint64 notAfterBlock, uint256 blockNumber);
+    /// @dev `recovered` is the key the signature recovers to. It is address(0) when the validator is a
+    /// contract and that contract did not accept the verdict.
     error InvalidValidatorSignature(address recovered);
     error VerdictFromFuture(uint64 checkedAtBlock, uint256 blockNumber);
     error VerdictTooOld(uint64 checkedAtBlock, uint256 blockNumber, uint64 maxAgeBlocks);
@@ -156,7 +158,8 @@ contract KuruGate is Ownable2Step, EIP712, ReentrancyGuard {
         // 1 to 4. Agent only, allowlisted selector, fresh nonce, live intent; bind data and claims.
         bytes32 intentHash = _checkIntent(data, claimsHash, nonce, notAfterBlock);
 
-        // 5. The verdict, its tally, and the premises must be signed by the current validator.
+        // 5. The verdict, its tally, and the premises must be attested by the current validator:
+        // signed by its key, or accepted by its contract.
         _checkValidator(intentHash, verdict, premises, validatorSig);
 
         // 6. The verdict must be fresh.
@@ -282,6 +285,16 @@ contract KuruGate is Ownable2Step, EIP712, ReentrancyGuard {
         );
     }
 
+    /// @dev The validator is a plain key or a contract, told apart the way OpenZeppelin's
+    /// SignatureChecker tells them apart. An address with no code is checked with ECDSA, exactly as
+    /// before. An address with code is asked through ERC-1271 and ECDSA is never run against it, so
+    /// the key an address was derived from stops counting once that address has code. That includes
+    /// an EOA that delegates its code (EIP-7702): the gate asks the delegate.
+    /// For a contract validator the gate names no signature scheme. That contract decides what its
+    /// attestation is: one key it can rotate, several signers, another curve, or approvals its
+    /// members record on chain, in which case `validatorSig` is empty. It can change that without a
+    /// new gate. Whatever it accepts, the digest binds the intent, the outcome, the block, the
+    /// receipt hash, the tally and the premises, and every later step still runs.
     function _checkValidator(
         bytes32 intentHash,
         VerdictRule.Verdict calldata verdict,
@@ -290,8 +303,13 @@ contract KuruGate is Ownable2Step, EIP712, ReentrancyGuard {
     ) internal view {
         bytes32 digest =
             _hashTypedDataV4(VerdictRule.hashVerdict(intentHash, verdict, VerdictRule.hashPremises(premises)));
-        address recovered = ECDSA.recover(digest, validatorSig);
-        if (recovered != validator) revert InvalidValidatorSignature(recovered);
+        address currentValidator = validator;
+        if (currentValidator.code.length == 0) {
+            address recovered = ECDSA.recover(digest, validatorSig);
+            if (recovered != currentValidator) revert InvalidValidatorSignature(recovered);
+        } else if (!SignatureChecker.isValidERC1271SignatureNowCalldata(currentValidator, digest, validatorSig)) {
+            revert InvalidValidatorSignature(address(0));
+        }
     }
 
     function _checkAge(uint64 checkedAtBlock) internal view {

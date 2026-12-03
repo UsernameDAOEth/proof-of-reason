@@ -13,6 +13,12 @@ import {IMetaMorphoV1_1Base, MarketAllocation} from "metamorpho-v1.1/interfaces/
 import {Id, Market, MarketParams} from "../lib/metamorpho-v1.1/lib/morpho-blue/src/interfaces/IMorpho.sol";
 
 import {ReasonGate} from "../src/ReasonGate.sol";
+import {
+    MockKeyedValidator,
+    MockQuorumValidator,
+    MockRefusingValidator,
+    MockRevertingValidator
+} from "./mocks/MockValidators.sol";
 import {VerdictRule} from "../src/VerdictRule.sol";
 
 /// @dev Morpho Blue stand-in: `market(id)` returns whatever state the test set. Only the two fields
@@ -1142,6 +1148,229 @@ contract ReasonGateTest is Test {
         premises[0].kind = 3;
         vm.expectRevert(abi.encodeWithSelector(VerdictRule.PremiseKindUnsupported.selector, uint8(3)));
         gate.previewPremises(premises);
+        assertEq(vault.calls(), 0);
+    }
+
+    // ---------------------------------------------------------------- contract validator (ERC-1271)
+
+    function _setValidator(address newValidator) internal {
+        vm.prank(owner);
+        gate.setValidator(newValidator);
+    }
+
+    function _oneMemberQuorum(address member) internal returns (MockQuorumValidator) {
+        address[] memory members = new address[](1);
+        members[0] = member;
+        return new MockQuorumValidator(members, 1);
+    }
+
+    function test_contractValidator_signedByItsKey_executes() public {
+        MockKeyedValidator keyed = new MockKeyedValidator(vm.addr(safeSignerKey));
+        _setValidator(address(keyed));
+
+        Call memory c = _call(PASS);
+        bytes memory sig = _signVerdictFor(safeSignerKey, c, block.chainid, address(gate));
+        vm.expectEmit(true, false, false, true, address(gate));
+        emit ReasonGate.Executed(_intentHash(c), PASS, c.receiptHash, false);
+        _exec(c, sig, "");
+        assertEq(vault.calls(), 1);
+    }
+
+    function test_contractValidator_formerValidatorKeyNoLongerCounts() public {
+        MockKeyedValidator keyed = new MockKeyedValidator(vm.addr(safeSignerKey));
+        _setValidator(address(keyed));
+
+        // Signed by the key that was the validator until the owner replaced it.
+        Call memory c = _call(PASS);
+        bytes memory stale = _signVerdict(c);
+        vm.expectRevert(abi.encodeWithSelector(ReasonGate.InvalidValidatorSignature.selector, address(0)));
+        _exec(c, stale, "");
+        assertEq(vault.calls(), 0);
+    }
+
+    function test_contractValidator_rotatesItsKeyWithoutTouchingTheGate() public {
+        uint256 nextKey = 0xC0FFEE;
+        MockKeyedValidator keyed = new MockKeyedValidator(vm.addr(safeSignerKey));
+        _setValidator(address(keyed));
+        keyed.setSigner(vm.addr(nextKey));
+        assertEq(gate.validator(), address(keyed));
+
+        Call memory c = _call(PASS);
+        bytes memory retired = _signVerdictFor(safeSignerKey, c, block.chainid, address(gate));
+        vm.expectRevert(abi.encodeWithSelector(ReasonGate.InvalidValidatorSignature.selector, address(0)));
+        _exec(c, retired, "");
+
+        _exec(c, _signVerdictFor(nextKey, c, block.chainid, address(gate)), "");
+        assertEq(vault.calls(), 1);
+    }
+
+    function test_validatorWithCode_isNeverCheckedWithEcdsa() public {
+        // A good signature by the validator's own key.
+        Call memory c = _call(PASS);
+        bytes memory sig = _signVerdict(c);
+
+        // The validator's address gains code that does not answer ERC-1271, as an EOA that delegates
+        // its code would. The key the address was derived from no longer counts.
+        vm.etch(validator, hex"00");
+        vm.expectRevert(abi.encodeWithSelector(ReasonGate.InvalidValidatorSignature.selector, address(0)));
+        _exec(c, sig, "");
+        assertEq(vault.calls(), 0);
+
+        // Without code it is a plain key again, and the same signature is accepted.
+        vm.etch(validator, "");
+        _exec(c, sig, "");
+        assertEq(vault.calls(), 1);
+    }
+
+    function test_contractValidator_quorumOfTransactions_needsNoSignature() public {
+        address[] memory members = new address[](3);
+        members[0] = makeAddr("validator one");
+        members[1] = makeAddr("validator two");
+        members[2] = makeAddr("validator three");
+        address stranger = makeAddr("stranger");
+        MockQuorumValidator quorum = new MockQuorumValidator(members, 2);
+        _setValidator(address(quorum));
+
+        Call memory c = _call(PASS);
+        c.premises = _fixturePremises();
+        bytes32 intentHash = _intentHash(c);
+        bytes32 digest = _verdictDigestFor(c, block.chainid, address(gate));
+        bytes memory refused = abi.encodeWithSelector(ReasonGate.InvalidValidatorSignature.selector, address(0));
+
+        // Nobody has approved.
+        vm.expectRevert(refused);
+        _exec(c, "", "");
+
+        // One of three is not a quorum, and a stranger cannot add to it.
+        vm.prank(members[0]);
+        quorum.approve(digest);
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(MockQuorumValidator.NotMember.selector, stranger));
+        quorum.approve(digest);
+        vm.expectRevert(refused);
+        _exec(c, "", "");
+        assertEq(vault.calls(), 0);
+
+        // Two of three: the gate forwards, with no signature anywhere, and still reads the premises itself.
+        vm.prank(members[2]);
+        quorum.approve(digest);
+        vm.expectEmit(true, true, false, true, address(gate));
+        emit ReasonGate.PremiseHeld(intentHash, MARKET, 1, 0.8e18);
+        vm.expectEmit(true, true, false, true, address(gate));
+        emit ReasonGate.PremiseHeld(intentHash, MARKET, 2, 200_000e6);
+        vm.expectEmit(true, false, false, true, address(gate));
+        emit ReasonGate.Executed(intentHash, PASS, c.receiptHash, false);
+        _exec(c, "", "");
+        assertEq(vault.calls(), 1);
+    }
+
+    function test_contractValidator_approvalBindsTheWholeVerdict() public {
+        address member = makeAddr("validator one");
+        MockQuorumValidator quorum = _oneMemberQuorum(member);
+        _setValidator(address(quorum));
+        ReasonGate other = _deployGate(owner);
+        vm.prank(owner);
+        other.setValidator(address(quorum));
+
+        Call memory c = _call(PASS);
+        c.premises = _fixturePremises();
+        vm.prank(member);
+        quorum.approve(_verdictDigestFor(c, block.chainid, address(gate)));
+        bytes memory refused = abi.encodeWithSelector(ReasonGate.InvalidValidatorSignature.selector, address(0));
+
+        // Other calldata.
+        Call memory changed = _call(PASS);
+        changed.premises = _fixturePremises();
+        changed.data = _allocateData(1_000_000e6);
+        vm.expectRevert(refused);
+        _exec(changed, "", "");
+
+        // A widened premise.
+        changed = _call(PASS);
+        changed.premises = _fixturePremises();
+        changed.premises[0].hi = type(uint256).max;
+        vm.expectRevert(refused);
+        _exec(changed, "", "");
+
+        // Another count.
+        changed = _call(PASS);
+        changed.premises = _fixturePremises();
+        changed.tally.missingCount = 1;
+        vm.expectRevert(refused);
+        _exec(changed, "", "");
+
+        // Another gate with the same validator: the digest names the gate it was made for.
+        vm.expectRevert(refused);
+        _exec(other, c, "", "");
+
+        // The verdict that was approved, on the gate it was approved for.
+        _exec(c, "", "");
+        assertEq(vault.calls(), 1);
+        assertEq(vault.lastCaller(), address(gate));
+    }
+
+    function test_contractValidator_cannotApproveWhatTheGateRefuses() public {
+        address member = makeAddr("validator one");
+        MockQuorumValidator quorum = _oneMemberQuorum(member);
+        _setValidator(address(quorum));
+
+        // A FAIL stays refuted.
+        Call memory failed = _call(FAIL);
+        vm.prank(member);
+        quorum.approve(_verdictDigestFor(failed, block.chainid, address(gate)));
+        vm.expectRevert(
+            abi.encodeWithSelector(ReasonGate.Refuted.selector, _intentHash(failed), failed.receiptHash)
+        );
+        _exec(failed, "", "");
+
+        // An outcome the tally does not derive stays inconsistent.
+        Call memory inconsistent = _call(PASS);
+        inconsistent.tally.unverifiableCount = 1;
+        vm.prank(member);
+        quorum.approve(_verdictDigestFor(inconsistent, block.chainid, address(gate)));
+        vm.expectRevert(abi.encodeWithSelector(VerdictRule.OutcomeInconsistent.selector, PASS, WAIT));
+        _exec(inconsistent, "", "");
+
+        // A premise the chain refutes stays refuted.
+        Call memory drifted = _call(PASS);
+        drifted.premises = _fixturePremises();
+        vm.prank(member);
+        quorum.approve(_verdictDigestFor(drifted, block.chainid, address(gate)));
+        morpho.set(MARKET, SUPPLY, 820_000e6);
+        vm.expectRevert(
+            abi.encodeWithSelector(VerdictRule.PremiseRefuted.selector, MARKET, uint8(1), 0.82e18, 0.79e18, 0.81e18)
+        );
+        _exec(drifted, "", "");
+
+        // A stale verdict stays stale.
+        Call memory stale = _call(PASS);
+        stale.checkedAtBlock = uint64(block.number - DEFAULT_MAX_AGE - 1);
+        vm.prank(member);
+        quorum.approve(_verdictDigestFor(stale, block.chainid, address(gate)));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ReasonGate.VerdictTooOld.selector, stale.checkedAtBlock, block.number, DEFAULT_MAX_AGE
+            )
+        );
+        _exec(stale, "", "");
+        assertEq(vault.calls(), 0);
+    }
+
+    function test_contractValidator_thatRefusesRevertsOrCannotAnswer_isRefused() public {
+        Call memory c = _call(PASS);
+        // A well-formed signature by the old validator key changes nothing: a contract is asked, not recovered.
+        bytes memory sig = _signVerdict(c);
+        bytes memory refused = abi.encodeWithSelector(ReasonGate.InvalidValidatorSignature.selector, address(0));
+
+        address[3] memory validators =
+            [address(new MockRefusingValidator()), address(new MockRevertingValidator()), address(morpho)];
+        for (uint256 i; i < validators.length; ++i) {
+            _setValidator(validators[i]);
+            vm.expectRevert(refused);
+            _exec(c, sig, "");
+            vm.expectRevert(refused);
+            _exec(c, "", "");
+        }
         assertEq(vault.calls(), 0);
     }
 }

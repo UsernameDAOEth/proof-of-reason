@@ -9,6 +9,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import {IKuruMarginAccount, KuruGate} from "../src/KuruGate.sol";
 import {VerdictRule} from "../src/VerdictRule.sol";
+import {MockKeyedValidator, MockQuorumValidator} from "./mocks/MockValidators.sol";
 
 /// @dev Kuru OrderBook and Router entry points. Signatures from the official SDK ABIs
 /// (kuru-labs/kuru-sdk 0.0.95); see docs/MONAD.md section 11.
@@ -869,5 +870,85 @@ contract KuruGateTest is Test {
         (heldAll, observed) = gate.previewPremises(_bookPremises());
         assertFalse(heldAll);
         assertEq(observed[0], 1);
+    }
+
+    // ---------------------------------------------------------------- contract validator (ERC-1271)
+
+    function test_contractValidator_signedByItsKey_executes() public {
+        uint256 innerKey = 0x5AFE;
+        MockKeyedValidator keyed = new MockKeyedValidator(vm.addr(innerKey));
+        vm.prank(owner);
+        gate.setValidator(address(keyed));
+
+        Call memory c = _call(PASS);
+        // The key that was the validator until the owner replaced it no longer counts.
+        bytes memory stale = _signVerdict(c);
+        vm.expectRevert(abi.encodeWithSelector(KuruGate.InvalidValidatorSignature.selector, address(0)));
+        _exec(c, stale, "");
+
+        vm.expectEmit(true, false, false, true, address(gate));
+        emit KuruGate.Executed(_intentHash(c), PASS, c.receiptHash, false);
+        _exec(c, _signVerdictFor(innerKey, c, block.chainid, address(gate)), "");
+        assertEq(venue.calls(), 1);
+    }
+
+    function test_validatorWithCode_isNeverCheckedWithEcdsa() public {
+        Call memory c = _call(PASS);
+        bytes memory sig = _signVerdict(c);
+
+        // The validator's address gains code that does not answer ERC-1271, as an EOA that delegates
+        // its code would. The key the address was derived from no longer counts.
+        vm.etch(validator, hex"00");
+        vm.expectRevert(abi.encodeWithSelector(KuruGate.InvalidValidatorSignature.selector, address(0)));
+        _exec(c, sig, "");
+        assertEq(venue.calls(), 0);
+
+        vm.etch(validator, "");
+        _exec(c, sig, "");
+        assertEq(venue.calls(), 1);
+    }
+
+    function test_contractValidator_quorumOfTransactions_needsNoSignature() public {
+        address[] memory members = new address[](3);
+        members[0] = makeAddr("validator one");
+        members[1] = makeAddr("validator two");
+        members[2] = makeAddr("validator three");
+        MockQuorumValidator quorum = new MockQuorumValidator(members, 2);
+        vm.prank(owner);
+        gate.setValidator(address(quorum));
+
+        Call memory c = _call(PASS);
+        c.premises = _bookPremises();
+        bytes32 digest = _verdictDigestFor(c, block.chainid, address(gate));
+        bytes memory refused = abi.encodeWithSelector(KuruGate.InvalidValidatorSignature.selector, address(0));
+
+        vm.prank(members[0]);
+        quorum.approve(digest);
+        vm.expectRevert(refused);
+        _exec(c, "", "");
+        assertEq(venue.calls(), 0);
+
+        // Two of three have approved in transactions of their own: the gate forwards, with no
+        // signature anywhere, after reading the book itself.
+        vm.prank(members[1]);
+        quorum.approve(digest);
+        vm.expectEmit(true, false, false, true, address(gate));
+        emit KuruGate.Executed(_intentHash(c), PASS, c.receiptHash, false);
+        _exec(c, "", "");
+        assertEq(venue.calls(), 1);
+
+        // The chain keeps the last word: a second verdict with a full quorum is refused once the book moves.
+        Call memory d = _call(PASS);
+        d.nonce = 8;
+        d.premises = _bookPremises();
+        bytes32 nextDigest = _verdictDigestFor(d, block.chainid, address(gate));
+        vm.prank(members[0]);
+        quorum.approve(nextDigest);
+        vm.prank(members[2]);
+        quorum.approve(nextDigest);
+        venue.setBook(1, 1);
+        vm.expectPartialRevert(VerdictRule.PremiseRefuted.selector);
+        _exec(d, "", "");
+        assertEq(venue.calls(), 1);
     }
 }
