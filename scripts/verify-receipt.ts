@@ -15,7 +15,8 @@
  *   6. signature (only with --sig) recover the signer of the verdict the agent was handed
  *
  * Reads only. No key, no payment, no write. Exit code 0 when every step agrees, 1 otherwise.
- * The engine reads one claim at a time at a pinned block, so any archive-capable Monad RPC works.
+ * The engine reads one claim at a time at a pinned block, so any Monad RPC that still holds state at
+ * that block works. Monad has no separate archive tier (docs/MONAD.md section 8).
  */
 import { readFileSync } from 'node:fs'
 import { createPublicClient, http, keccak256, parseAbi, parseAbiItem, recoverTypedDataAddress } from 'viem'

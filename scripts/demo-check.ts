@@ -112,8 +112,9 @@ export const GAS_MARGIN_DENOMINATOR = 10n
 
 /**
  * The deployed gate is v1, ruleset REASON-R0: EIP712("Proof of Reason", "1") at
- * contracts/src/ReasonGate.sol line 72 as committed (last changed in 14ad855, the source deployed in
- * Phase 2B, unchanged at HEAD). The live
+ * contracts/src/ReasonGate.sol line 72 as committed in 14ad855, the source deployed in Phase 2B and
+ * unchanged up to 43f6c28 (`git show 43f6c28:contracts/src/ReasonGate.sol`). The working tree holds
+ * gate v2, which this script does not speak yet. The live
  * validator signs under this version too. The engine's gateDomain now names the next gate's
  * version, so the v1 domain is spelled out here and hashed with the engine's own Intent and
  * Override types, which v1 and v2 share.
@@ -147,7 +148,7 @@ const morphoPositionAbi = parseAbi([
   'function market(bytes32 id) view returns (uint128 totalSupplyAssets, uint128 totalSupplyShares, uint128 totalBorrowAssets, uint128 totalBorrowShares, uint128 lastUpdate, uint128 fee)',
 ])
 
-// Gate v1 exactly as deployed at GATE (contracts/src/ReasonGate.sol as committed at HEAD): the verdict
+// Gate v1 exactly as deployed at GATE (contracts/src/ReasonGate.sol as committed at 43f6c28): the verdict
 // travels as three flat arguments, and there is no tally, no premise and no previewPremises. The
 // errors are listed so a simulated call decodes its revert by name.
 export const gateAbi = parseAbi([
@@ -681,7 +682,7 @@ export function verdictMatchesIntent(saved: SavedCheck, gate: Address = GATE, ch
 /**
  * The gate owner's consent to execute a WAIT: EIP-712 Override(bytes32 intentHash) under the v1
  * domain. The gate checks it against owner() (contracts/src/ReasonGate.sol lines 193 and 194 at
- * HEAD, the deployed source).
+ * 43f6c28, the deployed source).
  */
 export async function signOverride(owner: LocalAccount, intentHash: Hex, gate: Address = GATE): Promise<Hex> {
   return owner.signTypedData({

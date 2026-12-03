@@ -217,6 +217,11 @@ validator signs (domain version 2: a tally next to the outcome, and the hash of 
 re-asserts on chain), so a v1 signature is refused by v2 and a v2 signature by v1. The worker, the
 demo script, the Envio indexer and the site all move to the new address in one pass, below.
 
+Order, noted 2026-12-03. From the commit that merges gate v2, `worker/` signs under domain version
+2, which the v1 gate refuses. Do not run `wrangler deploy` in `worker/` until the v2 gate below is
+deployed and `GATE_ADDRESS` names it. Until then the live API keeps serving v1 verdicts from the
+deployment it already has. `site/` is a separate worker and is not affected.
+
 Tag v1 first, at your terminal, on the commit before the v2 changes:
 
 ```sh
@@ -266,7 +271,10 @@ Expected: 0xD5D960E8C380B724a48AC59E2DfF1b2CB4a1eAee, the keccak of the v2 Verdi
 Move everything that names the gate, in one commit:
 - `worker/wrangler.toml`: `GATE_ADDRESS` = $GATE, then `pnpm exec wrangler deploy` from `worker/`
   (secrets are unchanged: same validator key, same RPC).
-- `scripts/demo-check.ts`: `GATE`.
+- `scripts/demo-check.ts`: `GATE`, and its v2 path. As of 2026-12-03 the script speaks to the v1
+  gate only: `GATE_DOMAIN_VERSION` is 1 and `gateAbi` is the v1 nine-argument `execute`, so it
+  refuses a version 2 verdict before sending. The v2 `execute` arguments, the `previewPremises`
+  call and the v2 errors have to land, tested, before this step.
 - `scripts/facts.json`: the Gate row, then `node scripts/gen-readme.ts` regenerates README.md, and
   `site/public/index.html` must show the same address (scripts/test/readme.test.ts holds them
   together). Keep the first receipt's row: it names the v1 gate and stays true.

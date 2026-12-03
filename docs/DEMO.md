@@ -72,8 +72,9 @@ It refuses a FAIL unless `--simulate` is given, and a WAIT unless `--owner-sig` 
   `PRIVATE_KEY` from `contracts/.env.deploy`, after checking that the key's address is the gate's
   live `owner()` (0xBBfcf117A17eBC65F562e06AfDe5995cD38AA1AF, which also owns the vault). The gate
   checks exactly that signer: `SignatureChecker.isValidSignatureNow(owner(), digest, ownerSig)` at
-  `contracts/src/ReasonGate.sol` line 194 as committed at HEAD, the deployed v1 source (read it with
-  `git show HEAD:contracts/src/ReasonGate.sol`). The key is never printed.
+  `contracts/src/ReasonGate.sol` line 194 as committed at 43f6c28, the deployed v1 source (read it
+  with `git show 43f6c28:contracts/src/ReasonGate.sol`; the working tree holds gate v2). The key is
+  never printed.
 
 ### 4. `receipt --save PATH`
 
@@ -185,7 +186,7 @@ claim still holds; the receipt lists the rate alone under `failing`, with what w
 
 `execute --simulate` asks the gate, without sending, and prints `the gate reverts: Refuted(...)`
 with this check's intent hash and receipt hash: the check at line 191 of the deployed
-`contracts/src/ReasonGate.sol` (HEAD). The vault stays at about A 1 / B 9.
+`contracts/src/ReasonGate.sol` (43f6c28). The vault stays at about A 1 / B 9.
 
 ### Take 3: WAIT, B to A, liquidity left out, owner override
 

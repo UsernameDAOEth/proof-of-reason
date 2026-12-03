@@ -346,8 +346,9 @@ Both are in the receipt (`verdict.tally`, `verdict.premisesHash`, `premises`) an
 Not re-asserted, and why: rate (the IRM read and `exp()` stay off chain), identity (a Morpho market
 id is the hash of its parameters, so identity cannot change between the check and the execution),
 vault_rate and balance (audit-only kinds), decision and position (not chain state at the venue). Those
-stay validator observations at `checkedAtBlock`, pinned, and anyone with an archive node re-runs them
-(scripts/verify-receipt.ts step 3). The receipt's `premises` list says which claims the chain checked.
+stay validator observations at `checkedAtBlock`, pinned, and anyone re-runs them through an RPC that
+still holds state at that block (scripts/verify-receipt.ts step 3; section 8 says which RPC). The
+receipt's `premises` list says which claims the chain checked.
 
 Two properties, both tested in contracts/test/ReasonGate.t.sol and KuruGate.t.sol:
 
@@ -390,10 +391,13 @@ engine produced and the gate accepts, with two premises re-asserted against a mo
 ### Gas, and what Monad changes about it
 
 Monad charges the gas limit, not the gas used (docs.monad.xyz, gas pricing). A refused `execute` pays
-its whole limit. So the demo's `execute` (scripts/demo-check.ts) calls `previewPremises` first, a
-free view that returns the same readings the gate would make, and refuses before sending if any
-premise is already refuted. Agents integrating the gate should do the same: `eth_call`
-`previewPremises`, then `eth_estimateGas` on `execute`, then send with a modest margin.
+its whole limit. So the gate has `previewPremises`, a free view that returns the same readings the
+gate would make, and an agent should refuse before sending if any premise is already refuted:
+`eth_call` `previewPremises`, then `eth_estimateGas` on `execute`, then send with a modest margin.
+
+Noted 2026-12-03: the demo script does not do this yet. scripts/demo-check.ts speaks to the deployed
+v1 gate only (`GATE_DOMAIN_VERSION`, `gateAbi`). Its v2 path, with this preview, has to land before
+the first REASON-R1 execute (docs/DEPLOY_RUNBOOK.md step 5b).
 
 Each re-asserted Morpho premise is one `market(id)` staticcall: the cold account access plus the
 market struct's storage slots, which sit on one storage page (MIP-8: the first slot read on a page
@@ -473,9 +477,10 @@ What this does not do:
 
 After this change the gate trusts the validator for exactly two things: that the observations of
 non-re-asserted claims (rates above all) were read honestly at `checkedAtBlock`, and that the tally
-counts what the receipt shows. Both are checkable after the fact by anyone with an archive node,
-because the receipt pins the block and carries the claims. The gate trusts the validator for nothing
-about the rule, and for nothing about utilization, liquidity or the book at execution time.
+counts what the receipt shows. Both are checkable after the fact through an RPC that still holds
+state at the pinned block (section 8), because the receipt pins the block and carries the claims.
+The gate trusts the validator for nothing about the rule, and for nothing about utilization,
+liquidity or the book at execution time.
 
 What the change does not do. The validator still sees the agent's calldata and claims before the
 chain does. A dishonest validator could trade on that. Proof of Reason's answer today is a policy,
