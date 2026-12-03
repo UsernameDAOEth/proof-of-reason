@@ -94,13 +94,83 @@ h3 {
 
 header.site {
   border-bottom: 1px solid var(--rule);
-  padding: 1.5rem 0 1.75rem;
+  padding: 3.5rem 0 2.25rem;
+}
+
+header.site h1 {
+  font-size: clamp(2rem, 7vw, 3.4rem);
+  margin-bottom: 1rem;
 }
 
 .lede {
-  font-size: 1.05rem;
-  margin: 0 0 0.5rem;
-  max-width: 62ch;
+  font-size: clamp(1.05rem, 2.6vw, 1.35rem);
+  line-height: 1.45;
+  margin: 0 0 1rem;
+  max-width: 46ch;
+}
+
+.status {
+  color: var(--muted);
+  font-size: 0.8125rem;
+  margin-bottom: 1.5rem;
+}
+
+/* One action, one proof. The action is a bordered block, not a pill. */
+.cta {
+  margin-bottom: 1.75rem;
+}
+
+.cta a {
+  display: inline-block;
+  margin: 0 1.25rem 0.6rem 0;
+}
+
+.cta .button {
+  border: 1px solid var(--link);
+  padding: 0.6rem 1rem;
+  font-weight: 700;
+}
+
+header.site nav {
+  font-size: 0.8125rem;
+}
+
+header.site nav a {
+  color: var(--muted);
+  display: inline-block;
+  margin: 0 1.1rem 0.3rem 0;
+}
+
+header.site nav a:hover,
+header.site nav a:focus {
+  color: var(--canvas);
+}
+
+/* The one line with no body under it is the claim of the page: set it as a statement. */
+#witness h2 {
+  font-size: clamp(1.15rem, 3.2vw, 1.6rem);
+  text-transform: none;
+  letter-spacing: -0.01em;
+  line-height: 1.35;
+  margin: 0;
+  max-width: 30ch;
+}
+
+/* The first check reads as the record it is. */
+#first ul.plain {
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  padding: 1rem 1.1rem;
+  margin-bottom: 0.9rem;
+}
+
+#first ul.plain li:last-child {
+  margin-bottom: 0;
+}
+
+/* Everything from here down is for people who build. */
+#developers {
+  border-top: 1px solid var(--muted);
 }
 
 .muted {
@@ -260,6 +330,35 @@ footer.site {
 
 footer.site p {
   margin: 0 0 0.4rem;
+}
+
+/* Wide screens: the heading sits in its own column, so nineteen blocks can be scanned. */
+@media (min-width: 900px) {
+  .wrap {
+    max-width: 1040px;
+  }
+
+  main > section {
+    display: grid;
+    grid-template-columns: 15rem minmax(0, 1fr);
+    column-gap: 2.5rem;
+  }
+
+  main > section > * {
+    grid-column: 2;
+  }
+
+  main > section > h2 {
+    grid-column: 1;
+    grid-row: 1 / span 8;
+    align-self: start;
+    line-height: 1.5;
+  }
+
+  #witness > h2 {
+    grid-column: 1 / -1;
+    grid-row: auto;
+  }
 }
 
 @media (max-width: 640px) {

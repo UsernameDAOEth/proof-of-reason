@@ -73,7 +73,7 @@ function plainHalf(): { markup: string; text: string } {
 }
 
 /** The documented body limit in docs/SITE.md, which this suite holds the page to. */
-const BODY_LIMIT = 16000
+const BODY_LIMIT = 18000
 
 /** The token block copied from https://djzs.ai/style.css. */
 const TOKENS = {
@@ -187,6 +187,11 @@ describe('every fact is on the page, verbatim', () => {
     expect(html).toContain(
       'The 30-day audit reads MetaMorpho V1 vaults today. Morpho Vault V2, used by some curators, is not supported yet.',
     )
+    // Private Settlement is named as a limit, never as something this page offers.
+    expect(html).toContain(
+      'Receipts are public today. Monad Private Settlement is a published design and is not live. A check inside a private domain would need receipts disclosed only to named parties, and that is not built.',
+    )
+    expect(html.indexOf('Monad Private Settlement')).toBeGreaterThan(html.indexOf(DEVELOPER_LINE))
     // Below the line, where the developer names belong.
     expect(html.indexOf('The 30-day audit reads MetaMorpho V1 vaults today.')).toBeGreaterThan(html.indexOf(DEVELOPER_LINE))
   })
@@ -244,7 +249,8 @@ describe('every fact is on the page, verbatim', () => {
   it('carries the record links, including when the indexer lands', () => {
     expect(html).toContain('https://api.proofofreason.com/receipts/{intentHash}')
     expect(html).toContain('https://agents.proofofreason.com/agents/{gate}')
-    expect(html).toContain('Indexer deploys 28 Sep.')
+    expect(html).toContain('Not deployed yet.')
+    expect(html).not.toContain('Indexer deploys 28 Sep.')
     expect(html).toContain('https://djzs.ai/ruleset')
     expect(html).toContain('How the issuer handles being wrong')
   })
@@ -263,7 +269,7 @@ describe('every fact is on the page, verbatim', () => {
     expect(html).not.toContain('<a href="https://agents.proofofreason.com')
     // And the space before "Indexer" is in the source, not left to a collapsing newline.
     expect(html).toContain(
-      '<code>https://agents.proofofreason.com/agents/{gate}</code>. <span class="muted">Indexer deploys 28 Sep.</span>',
+      '<code>https://agents.proofofreason.com/agents/{gate}</code>. <span class="muted">Not deployed yet.</span>',
     )
   })
 
@@ -282,7 +288,9 @@ describe('every fact is on the page, verbatim', () => {
     expect(html).toContain('Running an allocator? Write a mandate with us:')
     expect(html).toContain('Proof of Reason, by DJZS AI, LLC.')
     expect(html).toContain('dj@proofofreason.com')
-    expect(html).toContain('Built for Monad Metropolis, Track 04.')
+    // Protocol wording since 2026-11-27: the page no longer presents itself as a hackathon entry.
+    expect(html).not.toContain('Metropolis')
+    expect(html.toLowerCase()).not.toContain('hackathon')
     expect(html).toContain('username.dj-z-s.eth')
     const ensNames = html.match(/[a-z0-9.-]+\.eth/g) ?? []
     expect([...new Set(ensNames)]).toEqual(['username.dj-z-s.eth'])
@@ -347,6 +355,15 @@ describe('plain words above the line', () => {
     for (const word of NEVER_ON_THIS_PAGE) {
       expect(html.toLowerCase(), word).not.toContain(word.toLowerCase())
     }
+  })
+
+  it('opens with one action and one proof, before any explanation', () => {
+    const header = html.slice(html.indexOf('<header class="site">'), html.indexOf('</header>'))
+    expect(header).toContain('Live on Monad mainnet. The first check ran on 25 September 2026.')
+    expect(header).toContain('<a class="button" href="mailto:dj@proofofreason.com?subject=30-day%20audit%20of%20our%20pool">Ask for a 30-day audit of your pool</a>')
+    expect(header).toContain('<a href="#first">See the first check</a>')
+    // Every link in the header's list lands on a block that exists.
+    for (const [, id] of header.matchAll(/href="#([a-z-]+)"/g)) expect(html, id).toContain(`<section id="${id}">`)
   })
 
   it('leads with the subtitle, not the developer line', () => {

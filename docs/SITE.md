@@ -51,15 +51,17 @@ curl -s -o /dev/null -w '%{http_code}\n' https://proofofreason.com/style.css
 curl -s -o /dev/null -w '%{http_code}\n' https://proofofreason.com/nothing-here
 ```
 
-Expected: `301 https://proofofreason.com/` (Always Use HTTPS), `0` script tags, a body under 16000
+Expected: `301 https://proofofreason.com/` (Always Use HTTPS), `0` script tags, a body under 18000
 bytes, `200` for the stylesheet, and `404` for anything else.
 
 The body limit was 12000 bytes until 2026-09-27, when the page gained the plain-language half that
 sits above the "For developers" line. The page is 13.4 KB at that rewrite. It was 15000 until
 2026-09-29, when the failures paragraph was rewritten with every case named and dated and its source
 line recorded, taking the page to 15.4 KB. The number is no longer only documented here:
-`site/test/site.test.ts` asserts `index.html` is under the same 16000, so this line and the suite
-cannot disagree. Raising it again means editing both.
+`site/test/site.test.ts` asserts `index.html` is under the same limit, so this line and the suite
+cannot disagree. Raising it again means editing both. It was 16000 until 2026-12-02, when the header
+gained a status line, one action, a link to the first check and a list of the page's blocks, the head
+gained sharing tags, and the limits gained the Private Settlement line, taking the page to 16.5 KB.
 
 ## When a fact on the page changes
 
@@ -69,6 +71,7 @@ the point. The addresses were checked on chain before first publication: the gat
 `validator()` match the vault and validator listed, the registry's `identityRegistry()` matches the
 identity registry listed, and `ownerOf(10258)` returns an owner.
 
-The agent compliance page is published as a pattern rather than a live link because the indexer
-deploys on 28 September (docs/ENVIO.md, "The 28 September rule"). When it is live, the link can point
+The agent compliance page is published as a pattern rather than a live link because the indexer is
+not deployed (docs/ENVIO.md, "The 28 September rule"; the page said "Indexer deploys 28 Sep." until
+2026-12-02, by which time that date had passed). When it is live, the link can point
 at a real gate address; the pattern stays correct either way.
