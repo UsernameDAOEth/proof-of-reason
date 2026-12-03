@@ -60,9 +60,19 @@ describe('a truthful block', () => {
     expect(result.outcome).toBe('PASS')
     expect(result.sent).toBe(true)
     expect(executor.sent).toHaveLength(1)
-    const call = executor.sent[0] as { data: `0x${string}`; outcome: number; receiptHash: string }
-    expect(call.outcome).toBe(1)
-    expect(call.receiptHash).toBe(result.receiptHash)
+    const call = executor.sent[0] as {
+      data: `0x${string}`
+      verdict: { outcome: number; receiptHash: string; tally: Record<string, number> }
+      premises: { subject: string; kind: number; lo: bigint; hi: bigint }[]
+    }
+    expect(call.verdict.outcome).toBe(1)
+    expect(call.verdict.receiptHash).toBe(result.receiptHash)
+    // REASON-R1: an all-clear tally, and the kuru_book claim became the bid and ask premises the
+    // gate re-asserts against the venue's own book at execution.
+    expect(call.verdict.tally).toEqual({ falseCount: 0, unverifiableCount: 0, missingCount: 0, mismatchCount: 0, violationCount: 0 })
+    expect(call.premises.map((p) => p.kind)).toEqual([3, 4])
+    expect(call.premises[0]!.subject).toBe(`0x000000000000000000000000${CONFIG.mandate.market.slice(2).toLowerCase()}`)
+    expect(call.premises[0]!.lo < 25_188_000_000_000_000n && call.premises[0]!.hi > 25_188_000_000_000_000n).toBe(true)
     // One tick inside the 0.025188 bid, 200 MON, cancelling the resting order, post-only.
     expect(call.data).toBe(encodeBatchUpdate('buy', 2_518_900n, 2_000_000_000_000n, [7]))
     const decoded = decodeFunctionData({ abi: kuruOrderBookAbi, data: call.data })

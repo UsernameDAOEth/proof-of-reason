@@ -13,6 +13,7 @@ import {
 } from "../../lib/metamorpho-v1.1/lib/morpho-blue/src/interfaces/IMorpho.sol";
 
 import {ReasonGate} from "../../src/ReasonGate.sol";
+import {VerdictRule} from "../../src/VerdictRule.sol";
 import {DeployVault} from "../../script/DeployVault.s.sol";
 import {DeployGate} from "../../script/DeployGate.s.sol";
 
@@ -26,8 +27,6 @@ contract MonadForkTest is Test {
     address internal constant MORPHO = 0xD5D960E8C380B724a48AC59E2DfF1b2CB4a1eAee;
     bytes32 internal constant MARKET_A_ID = 0x9e8441e7af65860feac831ebc117473e3033321abf528ebc8fbde1eeaaa3a626;
     bytes32 internal constant MARKET_B_ID = 0x093bd94086b08a013c96dc0776ebf663e9300e742a2c14479211cc35da6c3439;
-    bytes32 internal constant VERDICT_TYPEHASH =
-        keccak256("Verdict(bytes32 intentHash,uint8 outcome,uint64 checkedAtBlock,bytes32 receiptHash)");
     bytes32 internal constant INTENT_TYPEHASH =
         keccak256("Intent(address vault,bytes32 dataHash,bytes32 claimsHash,uint256 nonce,uint64 notAfterBlock)");
     bytes32 internal constant DOMAIN_TYPEHASH =
@@ -59,7 +58,7 @@ contract MonadForkTest is Test {
 
     function _digest(address gate, bytes32 structHash) internal view returns (bytes32) {
         bytes32 domain =
-            keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256("Proof of Reason"), keccak256("1"), block.chainid, gate));
+            keccak256(abi.encode(DOMAIN_TYPEHASH, keccak256("Proof of Reason"), keccak256("2"), block.chainid, gate));
         return keccak256(abi.encodePacked("\x19\x01", domain, structHash));
     }
 
@@ -97,23 +96,32 @@ contract MonadForkTest is Test {
                 abi.encode(INTENT_TYPEHASH, vault, keccak256(data), keccak256("claims"), uint256(1), notAfterBlock)
             )
         );
-        bytes32 verdict = _digest(
-            gate, keccak256(abi.encode(VERDICT_TYPEHASH, intentHash, uint8(1), checkedAt, keccak256("receipt")))
+        // REASON-R1: an all-clear tally and one live premise, market A's utilization anywhere in
+        // [0, 1e18], so the fork test exercises a real Morpho read inside execute.
+        VerdictRule.Tally memory tally;
+        VerdictRule.Premise[] memory premises = new VerdictRule.Premise[](1);
+        premises[0] = VerdictRule.Premise({subject: MARKET_A_ID, kind: 1, lo: 0, hi: 1e18});
+        bytes32 tallyHash = keccak256(abi.encode(VerdictRule.TALLY_TYPEHASH, uint8(0), uint8(0), uint8(0), uint8(0), uint8(0)));
+        bytes32 verdictDigest = _digest(
+            gate,
+            keccak256(
+                abi.encode(
+                    VerdictRule.VERDICT_TYPEHASH,
+                    intentHash,
+                    uint8(1),
+                    checkedAt,
+                    keccak256("receipt"),
+                    tallyHash,
+                    keccak256(abi.encode(premises))
+                )
+            )
         );
-        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(validatorKey, verdict);
+        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(validatorKey, verdictDigest);
+        VerdictRule.Verdict memory verdict =
+            VerdictRule.Verdict({outcome: 1, checkedAtBlock: checkedAt, receiptHash: keccak256("receipt"), tally: tally});
         vm.prank(agent);
         ReasonGate(gate)
-            .execute(
-                data,
-                keccak256("claims"),
-                1,
-                notAfterBlock,
-                1,
-                checkedAt,
-                keccak256("receipt"),
-                abi.encodePacked(sr, ss, sv),
-                ""
-            );
+            .execute(data, keccak256("claims"), 1, notAfterBlock, verdict, premises, abi.encodePacked(sr, ss, sv), "");
     }
 
     function test_fork_deployScriptsThenGateReallocates() public {

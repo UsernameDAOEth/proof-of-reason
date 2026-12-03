@@ -10,9 +10,28 @@ import {IVaultV2} from "vault-v2/interfaces/IVaultV2.sol";
 import {IERC20 as IVaultV2ERC20} from "vault-v2/interfaces/IERC20.sol";
 import {IERC4626 as IVaultV2ERC4626} from "vault-v2/interfaces/IERC4626.sol";
 import {IMetaMorphoV1_1Base, MarketAllocation} from "metamorpho-v1.1/interfaces/IMetaMorphoV1_1.sol";
-import {MarketParams} from "../lib/metamorpho-v1.1/lib/morpho-blue/src/interfaces/IMorpho.sol";
+import {Id, Market, MarketParams} from "../lib/metamorpho-v1.1/lib/morpho-blue/src/interfaces/IMorpho.sol";
 
 import {ReasonGate} from "../src/ReasonGate.sol";
+import {VerdictRule} from "../src/VerdictRule.sol";
+
+/// @dev Morpho Blue stand-in: `market(id)` returns whatever state the test set. Only the two fields
+/// the gate reads matter.
+contract MockMorpho {
+    mapping(bytes32 => Market) internal markets;
+    uint256 public reads;
+
+    function set(bytes32 id, uint128 totalSupplyAssets, uint128 totalBorrowAssets) external {
+        Market storage m = markets[id];
+        m.totalSupplyAssets = totalSupplyAssets;
+        m.totalBorrowAssets = totalBorrowAssets;
+        m.lastUpdate = uint128(block.timestamp);
+    }
+
+    function market(Id id) external view returns (Market memory) {
+        return markets[Id.unwrap(id)];
+    }
+}
 
 /// @dev Records every call. Function signatures mirror the real vault ABIs; the test checks the
 /// selectors against the Vault V2 and MetaMorpho V1.1 interfaces.
@@ -94,9 +113,16 @@ contract ReasonGateTest is Test {
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 internal constant INTENT_TYPEHASH =
         keccak256("Intent(address vault,bytes32 dataHash,bytes32 claimsHash,uint256 nonce,uint64 notAfterBlock)");
-    bytes32 internal constant VERDICT_TYPEHASH =
-        keccak256("Verdict(bytes32 intentHash,uint8 outcome,uint64 checkedAtBlock,bytes32 receiptHash)");
+    bytes32 internal constant TALLY_TYPEHASH = keccak256(
+        "Tally(uint8 falseCount,uint8 unverifiableCount,uint8 missingCount,uint8 mismatchCount,uint8 violationCount)"
+    );
+    bytes32 internal constant VERDICT_TYPEHASH = keccak256(
+        "Verdict(bytes32 intentHash,uint8 outcome,uint64 checkedAtBlock,bytes32 receiptHash,Tally tally,bytes32 premisesHash)"
+        "Tally(uint8 falseCount,uint8 unverifiableCount,uint8 missingCount,uint8 mismatchCount,uint8 violationCount)"
+    );
     bytes32 internal constant OVERRIDE_TYPEHASH = keccak256("Override(bytes32 intentHash)");
+    /// keccak256(abi.encode(new Premise[](0))): the hash of no premises.
+    bytes32 internal constant EMPTY_PREMISES_HASH = 0x569e75fc77c1a856f6daaf9e69d8a9566ca34aa47f9133711ce065a571af0cfd;
     uint256 internal constant SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
     /// Freshness bound default: 60 blocks, about 18 s on Monad.
@@ -114,10 +140,18 @@ contract ReasonGateTest is Test {
         uint8 outcome;
         uint64 checkedAtBlock;
         bytes32 receiptHash;
+        VerdictRule.Tally tally;
+        VerdictRule.Premise[] premises;
     }
 
     ReasonGate internal gate;
     MockVault internal vault;
+    MockMorpho internal morpho;
+
+    /// The fixture market of engine/test/fixtures.ts: supply 1,000,000e6, borrow 800,000e6.
+    bytes32 internal constant MARKET = 0xaf8957dd4928705e8b62a61bd6eff57dd7225ea25e90c485c91342a07b90daec;
+    uint128 internal constant SUPPLY = 1_000_000e6;
+    uint128 internal constant BORROW = 800_000e6;
 
     uint256 internal ownerKey = 0xA11CE;
     uint256 internal validatorKey = 0xB0B;
@@ -132,6 +166,8 @@ contract ReasonGateTest is Test {
         owner = vm.addr(ownerKey);
         validator = vm.addr(validatorKey);
         vault = new MockVault();
+        morpho = new MockMorpho();
+        morpho.set(MARKET, SUPPLY, BORROW);
         gate = _deployGate(owner);
     }
 
@@ -145,7 +181,41 @@ contract ReasonGateTest is Test {
     }
 
     function _deployGate(address gateOwner) internal returns (ReasonGate) {
-        return new ReasonGate(gateOwner, address(vault), validator, agent, _selectors());
+        return new ReasonGate(gateOwner, address(vault), address(morpho), validator, agent, _selectors());
+    }
+
+    /// A tally that derives `outcome`: PASS counts nothing, WAIT one UNVERIFIABLE, FAIL one FALSE.
+    /// Anything else (0, 4) gets the PASS tally so the outcome check, not the tally check, fires.
+    function _tallyFor(uint8 outcome) internal pure returns (VerdictRule.Tally memory t) {
+        if (outcome == WAIT) t.unverifiableCount = 1;
+        if (outcome == FAIL) t.falseCount = 1;
+    }
+
+    function _noPremises() internal pure returns (VerdictRule.Premise[] memory) {
+        return new VerdictRule.Premise[](0);
+    }
+
+    /// Utilization 80 percent plus or minus 1 pp in WAD, and a 100,000e6 withdrawable floor.
+    function _fixturePremises() internal pure returns (VerdictRule.Premise[] memory p) {
+        p = new VerdictRule.Premise[](2);
+        p[0] = VerdictRule.Premise({subject: MARKET, kind: 1, lo: 0.79e18, hi: 0.81e18});
+        p[1] = VerdictRule.Premise({subject: MARKET, kind: 2, lo: 100_000e6, hi: type(uint256).max});
+    }
+
+    function _verdictOf(Call memory c) internal pure returns (VerdictRule.Verdict memory) {
+        return VerdictRule.Verdict({
+            outcome: c.outcome, checkedAtBlock: c.checkedAtBlock, receiptHash: c.receiptHash, tally: c.tally
+        });
+    }
+
+    function _tallyHash(VerdictRule.Tally memory t) internal pure returns (bytes32) {
+        return keccak256(
+            abi.encode(TALLY_TYPEHASH, t.falseCount, t.unverifiableCount, t.missingCount, t.mismatchCount, t.violationCount)
+        );
+    }
+
+    function _premisesHash(VerdictRule.Premise[] memory p) internal pure returns (bytes32) {
+        return keccak256(abi.encode(p));
     }
 
     function _marketParams() internal pure returns (MarketParams memory) {
@@ -170,13 +240,15 @@ contract ReasonGateTest is Test {
             notAfterBlock: uint64(block.number + 10),
             outcome: outcome,
             checkedAtBlock: uint64(block.number - 1),
-            receiptHash: keccak256("receipt")
+            receiptHash: keccak256("receipt"),
+            tally: _tallyFor(outcome),
+            premises: _noPremises()
         });
     }
 
     function _domainSeparator(uint256 chainId, address verifyingContract) internal pure returns (bytes32) {
         return keccak256(
-            abi.encode(DOMAIN_TYPEHASH, keccak256("Proof of Reason"), keccak256("1"), chainId, verifyingContract)
+            abi.encode(DOMAIN_TYPEHASH, keccak256("Proof of Reason"), keccak256("2"), chainId, verifyingContract)
         );
     }
 
@@ -198,7 +270,13 @@ contract ReasonGateTest is Test {
     function _verdictDigestFor(Call memory c, uint256 chainId, address gateAddr) internal view returns (bytes32) {
         bytes32 structHash = keccak256(
             abi.encode(
-                VERDICT_TYPEHASH, _intentHashFor(c, chainId, gateAddr), c.outcome, c.checkedAtBlock, c.receiptHash
+                VERDICT_TYPEHASH,
+                _intentHashFor(c, chainId, gateAddr),
+                c.outcome,
+                c.checkedAtBlock,
+                c.receiptHash,
+                _tallyHash(c.tally),
+                _premisesHash(c.premises)
             )
         );
         return _typed(_domainSeparator(chainId, gateAddr), structHash);
@@ -229,15 +307,7 @@ contract ReasonGateTest is Test {
     function _exec(ReasonGate target, Call memory c, bytes memory validatorSig, bytes memory ownerSig) internal {
         vm.prank(agent);
         target.execute(
-            c.data,
-            c.claimsHash,
-            c.nonce,
-            c.notAfterBlock,
-            c.outcome,
-            c.checkedAtBlock,
-            c.receiptHash,
-            validatorSig,
-            ownerSig
+            c.data, c.claimsHash, c.nonce, c.notAfterBlock, _verdictOf(c), c.premises, validatorSig, ownerSig
         );
     }
 
@@ -264,12 +334,15 @@ contract ReasonGateTest is Test {
     function test_typehashesMatchBrief() public view {
         assertEq(gate.INTENT_TYPEHASH(), INTENT_TYPEHASH);
         assertEq(gate.VERDICT_TYPEHASH(), VERDICT_TYPEHASH);
+        assertEq(gate.TALLY_TYPEHASH(), TALLY_TYPEHASH);
         assertEq(gate.OVERRIDE_TYPEHASH(), OVERRIDE_TYPEHASH);
+        assertEq(_premisesHash(_noPremises()), EMPTY_PREMISES_HASH);
     }
 
     function test_initialState() public view {
         assertEq(gate.owner(), owner);
         assertEq(gate.vault(), address(vault));
+        assertEq(gate.morpho(), address(morpho));
         assertEq(gate.validator(), validator);
         assertEq(gate.agent(), agent);
         assertEq(gate.DEFAULT_MAX_AGE_BLOCKS(), DEFAULT_MAX_AGE);
@@ -277,14 +350,19 @@ contract ReasonGateTest is Test {
         (, string memory name, string memory version, uint256 chainId, address verifyingContract,,) =
             gate.eip712Domain();
         assertEq(name, "Proof of Reason");
-        assertEq(version, "1");
+        assertEq(version, "2");
         assertEq(chainId, block.chainid);
         assertEq(verifyingContract, address(gate));
     }
 
     function test_constructor_rejectsZeroVault() public {
         vm.expectRevert(ReasonGate.ZeroVault.selector);
-        new ReasonGate(owner, address(0), validator, agent, _selectors());
+        new ReasonGate(owner, address(0), address(morpho), validator, agent, _selectors());
+    }
+
+    function test_constructor_rejectsZeroMorpho() public {
+        vm.expectRevert(ReasonGate.ZeroMorpho.selector);
+        new ReasonGate(owner, address(vault), address(0), validator, agent, _selectors());
     }
 
     // ---------------------------------------------------------------- required cases
@@ -578,9 +656,7 @@ contract ReasonGateTest is Test {
         for (uint256 i; i < callers.length; ++i) {
             vm.prank(callers[i]);
             vm.expectRevert(abi.encodeWithSelector(ReasonGate.NotAgent.selector, callers[i]));
-            gate.execute(
-                c.data, c.claimsHash, c.nonce, c.notAfterBlock, c.outcome, c.checkedAtBlock, c.receiptHash, sig, ""
-            );
+            gate.execute(c.data, c.claimsHash, c.nonce, c.notAfterBlock, _verdictOf(c), c.premises, sig, "");
         }
         assertEq(vault.calls(), 0);
     }
@@ -660,9 +736,8 @@ contract ReasonGateTest is Test {
                     inner.claimsHash,
                     inner.nonce,
                     inner.notAfterBlock,
-                    inner.outcome,
-                    inner.checkedAtBlock,
-                    inner.receiptHash,
+                    _verdictOf(inner),
+                    inner.premises,
                     _signVerdict(inner),
                     ""
                 )
@@ -797,7 +872,7 @@ contract ReasonGateTest is Test {
             selectors[0] = IVaultV2.allocate.selector;
             selectors[1] = blocked[i];
             vm.expectRevert(abi.encodeWithSelector(ReasonGate.SelectorBlocked.selector, blocked[i]));
-            new ReasonGate(owner, address(vault), validator, agent, selectors);
+            new ReasonGate(owner, address(vault), address(morpho), validator, agent, selectors);
         }
     }
 
@@ -813,11 +888,13 @@ contract ReasonGateTest is Test {
     }
 
     /// @dev Same vector as engine/test/sign.test.ts. The signature below was produced by the
-    /// engine's signVerdict with the validator test key; here the gate accepts it.
+    /// engine's signVerdict with the validator test key (engine/scripts/gen-vector.ts prints the
+    /// whole vector); here the gate accepts it, re-asserts both premises, and forwards the call.
     function test_goldenVector_matchesEngine() public {
         address vectorGate = 0x1111111111111111111111111111111111111111;
         address vectorVault = 0x2222222222222222222222222222222222222222;
         address vectorAdapter = 0x3333333333333333333333333333333333333333;
+        address vectorMorpho = 0x4444444444444444444444444444444444444444;
         assertEq(block.chainid, 31337);
 
         bytes memory data = abi.encodeCall(IVaultV2.allocate, (vectorAdapter, abi.encode(_marketParams()), 1_000e6));
@@ -833,29 +910,238 @@ contract ReasonGateTest is Test {
                 abi.encode(INTENT_TYPEHASH, vectorVault, keccak256(data), keccak256("claims"), uint256(7), uint64(1010))
             )
         );
-        assertEq(intentHash, 0xa94cccb12b3b6bdaaf945734156b0352809f8ddd1ff1de7da1f8acdedd64c2c3);
+        assertEq(intentHash, 0x156609e498cb1fb514f6218cb25fe4c1306058113d4448a91ce8f98f5d004d69);
+
+        VerdictRule.Premise[] memory premises = _fixturePremises();
+        assertEq(_premisesHash(premises), 0x79c847ee8ad764cf3bfc4c6ae37389c7f334f85171db7964f3ced2d4d4bef49c);
+        VerdictRule.Tally memory tally;
         bytes32 verdictDigest = _typed(
             domainSeparator,
-            keccak256(abi.encode(VERDICT_TYPEHASH, intentHash, PASS, uint64(999), keccak256("receipt")))
+            keccak256(
+                abi.encode(
+                    VERDICT_TYPEHASH,
+                    intentHash,
+                    PASS,
+                    uint64(999),
+                    keccak256("receipt"),
+                    _tallyHash(tally),
+                    _premisesHash(premises)
+                )
+            )
         );
-        assertEq(verdictDigest, 0xbb4a5f0697e6e548c5896ca6e54b7565941de63815acd07df3cb5c30f8247892);
+        assertEq(verdictDigest, 0x2e82beb6f7c4907f771f7d49c81376d316ee25a008cc891551eea1c5bd757ee3);
         assertEq(
             _typed(domainSeparator, keccak256(abi.encode(OVERRIDE_TYPEHASH, intentHash))),
-            0x53abfd98cc0d267e4310d13a977706dcd5568911ccc3f990888688b66eb813c4
+            0x5018264b9538b172a2e68bef80c600657431a73e9026ce7055e0246ddc3518a6
         );
 
         bytes memory engineSig =
-            hex"520ff09bea6d20ee2f2d80b5c5e7275f1ac228ff72b0a427715b75f6e22eab113f6e5656c2d6e5e6809d62dc61edccf6bf2010ac6c93cc5e926f9cc557da51251c";
+            hex"f00685b861e6378af5ebab0cb766a35695ea5e65b1c067512ac7ca9af2124c1c4f972a02392c0bdcd7278495e851441c2dfd93dd244888b60a3eba7ba1e645371b";
         assertEq(engineSig, _sign(validatorKey, verdictDigest));
 
         deployCodeTo("ReasonGate.t.sol:MockVault", vectorVault);
+        deployCodeTo("ReasonGate.t.sol:MockMorpho", vectorMorpho);
+        MockMorpho(vectorMorpho).set(MARKET, SUPPLY, BORROW);
         deployCodeTo(
-            "ReasonGate.sol:ReasonGate", abi.encode(owner, vectorVault, validator, agent, _selectors()), vectorGate
+            "ReasonGate.sol:ReasonGate",
+            abi.encode(owner, vectorVault, vectorMorpho, validator, agent, _selectors()),
+            vectorGate
         );
+        VerdictRule.Verdict memory verdict =
+            VerdictRule.Verdict({outcome: PASS, checkedAtBlock: 999, receiptHash: keccak256("receipt"), tally: tally});
         vm.prank(agent);
-        ReasonGate(vectorGate)
-            .execute(data, keccak256("claims"), 7, 1010, PASS, 999, keccak256("receipt"), engineSig, "");
+        ReasonGate(vectorGate).execute(data, keccak256("claims"), 7, 1010, verdict, premises, engineSig, "");
         assertEq(MockVault(vectorVault).lastData(), data);
         assertEq(MockVault(vectorVault).lastCaller(), vectorGate);
+    }
+
+    // ---------------------------------------------------------------- REASON-R1: tally and premises
+
+    function test_tally_signedOutcomeMustMatchDerived() public {
+        // PASS signed over a tally with one FALSE: the validator's own count says FAIL.
+        Call memory c = _call(PASS);
+        c.tally.falseCount = 1;
+        bytes memory sig = _signVerdict(c);
+        vm.expectRevert(abi.encodeWithSelector(VerdictRule.OutcomeInconsistent.selector, PASS, FAIL));
+        _exec(c, sig, "");
+
+        // WAIT signed over an all-clear tally, with a valid owner override: the tally says PASS, so
+        // the override is not the gate's to grant.
+        Call memory w = _call(WAIT);
+        w.tally.unverifiableCount = 0;
+        bytes memory wsig = _signVerdict(w);
+        bytes memory ownerSig = _sign(ownerKey, _overrideDigest(w));
+        vm.expectRevert(abi.encodeWithSelector(VerdictRule.OutcomeInconsistent.selector, WAIT, PASS));
+        _exec(w, wsig, ownerSig);
+
+        // PASS signed over a tally with a missing kind: derived WAIT.
+        Call memory m = _call(PASS);
+        m.tally.missingCount = 2;
+        bytes memory msig = _signVerdict(m);
+        vm.expectRevert(abi.encodeWithSelector(VerdictRule.OutcomeInconsistent.selector, PASS, WAIT));
+        _exec(m, msig, "");
+        assertEq(vault.calls(), 0);
+    }
+
+    function test_tally_everyConsistentPairExecutesOrRefutesAsBefore() public {
+        // A consistent WAIT with an owner signature executes; a consistent FAIL still refutes.
+        Call memory w = _call(WAIT);
+        w.tally.missingCount = 1;
+        w.tally.unverifiableCount = 0;
+        _exec(w, _signVerdict(w), _sign(ownerKey, _overrideDigest(w)));
+        assertEq(vault.calls(), 1);
+
+        Call memory f = _call(FAIL);
+        f.nonce = 8;
+        f.tally.violationCount = 1;
+        f.tally.falseCount = 0;
+        vm.expectRevert(abi.encodeWithSelector(ReasonGate.Refuted.selector, _intentHash(f), f.receiptHash));
+        _exec(f, _signVerdict(f), "");
+    }
+
+    function test_premises_heldOnChain_executesAndEmits() public {
+        Call memory c = _call(PASS);
+        c.premises = _fixturePremises();
+        bytes32 intentHash = _intentHash(c);
+        bytes memory sig = _signVerdict(c);
+
+        vm.expectEmit(true, true, false, true, address(gate));
+        emit ReasonGate.PremiseHeld(intentHash, MARKET, 1, 0.8e18);
+        vm.expectEmit(true, true, false, true, address(gate));
+        emit ReasonGate.PremiseHeld(intentHash, MARKET, 2, 200_000e6);
+        vm.expectEmit(true, false, false, true, address(gate));
+        emit ReasonGate.Executed(intentHash, PASS, c.receiptHash, false);
+        _exec(c, sig, "");
+        assertEq(vault.calls(), 1);
+    }
+
+    function test_premises_utilizationDriftedOutOfBounds_reverts() public {
+        Call memory c = _call(PASS);
+        c.premises = _fixturePremises();
+        bytes memory sig = _signVerdict(c);
+        // Between the check and the execution, borrow moved to 82 percent of supply.
+        morpho.set(MARKET, SUPPLY, 820_000e6);
+        vm.expectRevert(
+            abi.encodeWithSelector(VerdictRule.PremiseRefuted.selector, MARKET, uint8(1), 0.82e18, 0.79e18, 0.81e18)
+        );
+        _exec(c, sig, "");
+        assertFalse(gate.usedNonce(c.nonce));
+        assertEq(vault.calls(), 0);
+    }
+
+    function test_premises_withdrawableBelowFloor_reverts() public {
+        Call memory c = _call(PASS);
+        c.premises = _fixturePremises();
+        c.premises[0].lo = 0;
+        c.premises[0].hi = type(uint256).max;
+        bytes memory sig = _signVerdict(c);
+        // Utilization is unconstrained now; liquidity fell to 50,000e6 against a 100,000e6 floor.
+        morpho.set(MARKET, SUPPLY, 950_000e6);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                VerdictRule.PremiseRefuted.selector, MARKET, uint8(2), uint256(50_000e6), uint256(100_000e6), type(uint256).max
+            )
+        );
+        _exec(c, sig, "");
+    }
+
+    function test_premises_waitOverrideStillReasserts() public {
+        // The owner may override a WAIT verdict. The owner cannot override the chain.
+        Call memory c = _call(WAIT);
+        c.premises = _fixturePremises();
+        bytes memory sig = _signVerdict(c);
+        bytes memory ownerSig = _sign(ownerKey, _overrideDigest(c));
+        morpho.set(MARKET, SUPPLY, 820_000e6);
+        vm.expectPartialRevert(VerdictRule.PremiseRefuted.selector);
+        _exec(c, sig, ownerSig);
+    }
+
+    function test_premises_edgeArithmeticMatchesEngine() public {
+        // supply 0 gives utilization 0 and withdrawable 0; borrow above supply floors withdrawable at 0.
+        Call memory c = _call(PASS);
+        c.premises = new VerdictRule.Premise[](2);
+        c.premises[0] = VerdictRule.Premise({subject: MARKET, kind: 1, lo: 0, hi: 0});
+        c.premises[1] = VerdictRule.Premise({subject: MARKET, kind: 2, lo: 0, hi: 0});
+        bytes memory sig = _signVerdict(c);
+        morpho.set(MARKET, 0, 0);
+        _exec(c, sig, "");
+        assertEq(vault.calls(), 1);
+
+        Call memory d = _call(PASS);
+        d.nonce = 8;
+        d.premises = new VerdictRule.Premise[](1);
+        d.premises[0] = VerdictRule.Premise({subject: MARKET, kind: 2, lo: 0, hi: 0});
+        morpho.set(MARKET, 100, 150);
+        _exec(d, _signVerdict(d), "");
+        assertEq(vault.calls(), 2);
+
+        // Exactly at a bound holds: 0.8e18 against [0.8e18, 0.8e18].
+        Call memory e = _call(PASS);
+        e.nonce = 9;
+        e.premises = new VerdictRule.Premise[](1);
+        e.premises[0] = VerdictRule.Premise({subject: MARKET, kind: 1, lo: 0.8e18, hi: 0.8e18});
+        morpho.set(MARKET, SUPPLY, BORROW);
+        _exec(e, _signVerdict(e), "");
+        assertEq(vault.calls(), 3);
+    }
+
+    function test_premises_unsupportedKind_reverts() public {
+        // A Kuru book kind on a Morpho gate: refused, never skipped.
+        Call memory c = _call(PASS);
+        c.premises = new VerdictRule.Premise[](1);
+        c.premises[0] = VerdictRule.Premise({subject: MARKET, kind: 3, lo: 0, hi: type(uint256).max});
+        bytes memory sig = _signVerdict(c);
+        vm.expectRevert(abi.encodeWithSelector(VerdictRule.PremiseKindUnsupported.selector, uint8(3)));
+        _exec(c, sig, "");
+
+        Call memory z = _call(PASS);
+        z.premises = new VerdictRule.Premise[](1);
+        z.premises[0] = VerdictRule.Premise({subject: MARKET, kind: 0, lo: 0, hi: type(uint256).max});
+        vm.expectRevert(abi.encodeWithSelector(VerdictRule.PremiseKindUnsupported.selector, uint8(0)));
+        _exec(z, _signVerdict(z), "");
+    }
+
+    function test_premises_tamperedAfterSigning_reverts() public {
+        Call memory c = _call(PASS);
+        c.premises = _fixturePremises();
+        bytes memory sig = _signVerdict(c);
+
+        // Widen a bound: the signature no longer covers the premises.
+        c.premises[0].hi = type(uint256).max;
+        vm.expectPartialRevert(ReasonGate.InvalidValidatorSignature.selector);
+        _exec(c, sig, "");
+
+        // Drop the premises altogether: same.
+        c.premises = _noPremises();
+        vm.expectPartialRevert(ReasonGate.InvalidValidatorSignature.selector);
+        _exec(c, sig, "");
+
+        // Change a count: same.
+        Call memory t = _call(PASS);
+        bytes memory tsig = _signVerdict(t);
+        t.tally.missingCount = 1;
+        vm.expectPartialRevert(ReasonGate.InvalidValidatorSignature.selector);
+        _exec(t, tsig, "");
+    }
+
+    function test_previewPremises_isFreeAndHonest() public {
+        VerdictRule.Premise[] memory premises = _fixturePremises();
+        (bool heldAll, uint256[] memory observed) = gate.previewPremises(premises);
+        assertTrue(heldAll);
+        assertEq(observed.length, 2);
+        assertEq(observed[0], 0.8e18);
+        assertEq(observed[1], 200_000e6);
+
+        morpho.set(MARKET, SUPPLY, 820_000e6);
+        (heldAll, observed) = gate.previewPremises(premises);
+        assertFalse(heldAll);
+        assertEq(observed[0], 0.82e18);
+        assertEq(observed[1], 180_000e6);
+
+        // The preview reverts on a kind the gate cannot read, exactly as execute would.
+        premises[0].kind = 3;
+        vm.expectRevert(abi.encodeWithSelector(VerdictRule.PremiseKindUnsupported.selector, uint8(3)));
+        gate.previewPremises(premises);
+        assertEq(vault.calls(), 0);
     }
 }

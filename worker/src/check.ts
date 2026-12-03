@@ -8,8 +8,10 @@ import { observeAll } from 'proof-of-reason-engine/morpho'
 import type { MorphoReader } from 'proof-of-reason-engine/morpho'
 import { observeTypedDecisionAll } from 'proof-of-reason-engine/kuru'
 import type { KuruReader } from 'proof-of-reason-engine/kuru'
+import type { Premise } from 'proof-of-reason-engine/premises'
 import { RULESET, buildReceipt, canonicalJson, receiptHash } from 'proof-of-reason-engine/receipt'
 import type { Receipt, ReceiptRegistryRecord } from 'proof-of-reason-engine/receipt'
+import type { Tally } from 'proof-of-reason-engine/tally'
 import { gateDomain, signVerdict } from 'proof-of-reason-engine/sign'
 import type { GateDomain } from 'proof-of-reason-engine/sign'
 import { OUTCOME_CODE, decide } from 'proof-of-reason-engine/verdict'
@@ -50,6 +52,12 @@ export type SignedVerdict = {
   outcome: 1 | 2 | 3
   checkedAtBlock: bigint
   receiptHash: Hex
+  /** REASON-R1: signed next to the outcome; the gate derives the outcome from it. */
+  tally: Tally
+  /** REASON-R1: keccak256(abi.encode(premises)), signed; the gate recomputes it from `premises`. */
+  premisesHash: Hex
+  /** The premises the agent passes to execute, in this order. The gate re-asserts each on chain. */
+  premises: Premise[]
   validator: Address
   signature: Hex
 }
@@ -169,6 +177,8 @@ export async function runCheck(
     outcome,
     checkedAtBlock,
     receiptHash: hash,
+    tally: receipt.verdict.tally,
+    premisesHash: receipt.verdict.premisesHash,
   })
 
   // Every verdict goes on the record, PASS, WAIT and FAIL alike. The response it posts is this
@@ -187,6 +197,9 @@ export async function runCheck(
       outcome,
       checkedAtBlock,
       receiptHash: hash,
+      tally: receipt.verdict.tally,
+      premisesHash: receipt.verdict.premisesHash,
+      premises: receipt.premises,
       validator: deps.account.address,
       signature,
     },

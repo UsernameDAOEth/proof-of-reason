@@ -6,9 +6,18 @@ import type { AnyObservation, ClaimResult } from './compare.ts'
 import { OUTCOME_CODE } from './verdict.ts'
 import type { FailingItem, Verdict } from './verdict.ts'
 import { gateDomain, hashIntent } from './sign.ts'
+import { premisesHash, premisesOf } from './premises.ts'
+import type { Premise } from './premises.ts'
+import { tallyOf } from './tally.ts'
+import type { Tally } from './tally.ts'
 
-export const RULESET = 'REASON-R0'
-export const ENGINE_VERSION = '0.2.0'
+/**
+ * REASON-R1 (2026-09-27): the verdict carries the tally the gate derives the outcome from, and the
+ * premises the gate re-asserts on chain at execution. REASON-R0 receipts (engine 0.2.x, domain
+ * version 1) have neither and were accepted only by the v1 gate.
+ */
+export const RULESET = 'REASON-R1'
+export const ENGINE_VERSION = '0.3.0'
 
 /** Carried by every receipt whose mandate requires no claim kinds. */
 export const PREMISE_CHECK_DISABLED = 'premise check disabled by mandate'
@@ -118,6 +127,12 @@ export type Receipt = {
     intentHash: Hex
   }
   claims: AnyClaim[]
+  /**
+   * The bounds the gate reads back from the chain at execution, derived from the claims by
+   * premises.ts. Claims of a kind the chain cannot evaluate have no entry here and stay validator
+   * observations at checkedAtBlock. keccak256(abi.encode(premises)) is signed in the Verdict.
+   */
+  premises: Premise[]
   action: ActionV0
   mandate: Mandate
   observations: AnyObservation[]
@@ -128,6 +143,9 @@ export type Receipt = {
     outcome: Verdict['outcome']
     outcomeCode: 1 | 2 | 3
     checkedAtBlock: bigint
+    /** Signed next to the outcome; the gate recomputes the outcome from it. */
+    tally: Tally
+    premisesHash: Hex
     failing: FailingItem[]
     missingKinds: AnyClaimKind[]
   }
@@ -145,6 +163,7 @@ export function buildReceipt(input: ReceiptInput): Receipt {
     notAfterBlock: input.notAfterBlock,
   })
   const mandate = parseAnyMandate(input.mandate)
+  const premises = premisesOf(claims)
   return {
     ruleset: RULESET,
     engineVersion: ENGINE_VERSION,
@@ -162,6 +181,7 @@ export function buildReceipt(input: ReceiptInput): Receipt {
       intentHash,
     },
     claims,
+    premises,
     action: parseAction(input.action),
     mandate,
     observations: [...input.observations],
@@ -170,6 +190,8 @@ export function buildReceipt(input: ReceiptInput): Receipt {
       outcome: input.verdict.outcome,
       outcomeCode: OUTCOME_CODE[input.verdict.outcome],
       checkedAtBlock: input.checkedAtBlock,
+      tally: tallyOf(input.verdict),
+      premisesHash: premisesHash(premises),
       failing: input.verdict.failing,
       missingKinds: input.verdict.missingKinds,
     },

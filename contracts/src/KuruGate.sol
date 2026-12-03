@@ -10,11 +10,20 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
+import {VerdictRule} from "./VerdictRule.sol";
+
 // The Kuru MarginAccount. Limit orders draw from here, so the gate's trading balance lives here and
 // not in the gate. Signatures from the official SDK (kuru-labs/kuru-sdk 0.0.95,
 // abi/MarginAccount.json), selectors in docs/MONAD.md section 11. deposit credits the user passed to
 // it, and withdraw only ever moves the caller's own balance, which is why both are owner-only
 // functions here and never forwardable calldata.
+// The Kuru OrderBook read the gate uses to re-assert a book premise at execution. Signature from the
+// official SDK (kuru-labs/kuru-sdk 0.0.95, abi/OrderBook.json), selector 0xb4de8b70 in docs/MONAD.md
+// section 11. Prices are quote per base scaled by 1e18.
+interface IKuruOrderBookView {
+    function bestBidAsk() external view returns (uint256 bestBid, uint256 bestAsk);
+}
+
 interface IKuruMarginAccount {
     function deposit(address user, address token, uint256 amount) external payable;
     function withdraw(uint256 amount, address token) external;
@@ -36,20 +45,22 @@ interface IKuruMarginAccount {
 /// - selectors that move tokens out of the gate can never be allowlisted.
 /// The Intent, Verdict, and Override types, the nonce, and the freshness bound are ReasonGate's, so
 /// one validator and one engine serve both gates. Intent.vault carries the venue address.
+/// Ruleset REASON-R1 (domain version 2): the outcome is recomputed from the signed tally, and a
+/// signed best bid or best ask premise is read back from the venue's own book at execution.
 contract KuruGate is Ownable2Step, EIP712, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    uint8 public constant PASS = 1;
-    uint8 public constant WAIT = 2;
-    uint8 public constant FAIL = 3;
+    uint8 public constant PASS = VerdictRule.PASS;
+    uint8 public constant WAIT = VerdictRule.WAIT;
+    uint8 public constant FAIL = VerdictRule.FAIL;
 
     /// @dev Freshness bound, as in ReasonGate: about 18 s on Monad. Owner-settable.
     uint64 public constant DEFAULT_MAX_AGE_BLOCKS = 60;
 
     bytes32 public constant INTENT_TYPEHASH =
         keccak256("Intent(address vault,bytes32 dataHash,bytes32 claimsHash,uint256 nonce,uint64 notAfterBlock)");
-    bytes32 public constant VERDICT_TYPEHASH =
-        keccak256("Verdict(bytes32 intentHash,uint8 outcome,uint64 checkedAtBlock,bytes32 receiptHash)");
+    bytes32 public constant VERDICT_TYPEHASH = VerdictRule.VERDICT_TYPEHASH;
+    bytes32 public constant TALLY_TYPEHASH = VerdictRule.TALLY_TYPEHASH;
     bytes32 public constant OVERRIDE_TYPEHASH = keccak256("Override(bytes32 intentHash)");
 
     /// @dev Selectors that could move the gate's balance out. Computed from the interfaces.
@@ -75,6 +86,8 @@ contract KuruGate is Ownable2Step, EIP712, ReentrancyGuard {
     mapping(uint256 nonce => bool used) public usedNonce;
 
     event Executed(bytes32 indexed intentHash, uint8 outcome, bytes32 receiptHash, bool ownerOverride);
+    /// @notice The venue's own reading of a premise at execution, inside the signed bounds.
+    event PremiseHeld(bytes32 indexed intentHash, bytes32 indexed subject, uint8 kind, uint256 observed);
     event ValidatorSet(address indexed previousValidator, address indexed newValidator);
     event AgentSet(address indexed previousAgent, address indexed newAgent);
     event MaxAgeBlocksSet(uint64 previousMaxAgeBlocks, uint64 newMaxAgeBlocks);
@@ -109,7 +122,7 @@ contract KuruGate is Ownable2Step, EIP712, ReentrancyGuard {
         address validator_,
         address agent_,
         bytes4[] memory selectors
-    ) Ownable(initialOwner) EIP712("Proof of Reason", "1") {
+    ) Ownable(initialOwner) EIP712("Proof of Reason", "2") {
         if (venue_ == address(0)) revert ZeroVenue();
         venue = venue_;
         quoteToken = quoteToken_;
@@ -128,30 +141,35 @@ contract KuruGate is Ownable2Step, EIP712, ReentrancyGuard {
         emit Funded(msg.sender, msg.value);
     }
 
-    /// @notice Forward `data` to the venue if the validator's verdict allows it.
-    /// @dev Same order of checks as ReasonGate, steps 1 to 10. Value is always 0.
+    /// @notice Forward `data` to the venue if the validator's verdict allows it and the venue agrees.
+    /// @dev Same order of checks as ReasonGate, steps 1 to 10 with 7a and 7b. Value is always 0.
     function execute(
         bytes calldata data,
         bytes32 claimsHash,
         uint256 nonce,
         uint64 notAfterBlock,
-        uint8 outcome,
-        uint64 checkedAtBlock,
-        bytes32 receiptHash,
+        VerdictRule.Verdict calldata verdict,
+        VerdictRule.Premise[] calldata premises,
         bytes calldata validatorSig,
         bytes calldata ownerSig
     ) external nonReentrant {
         // 1 to 4. Agent only, allowlisted selector, fresh nonce, live intent; bind data and claims.
         bytes32 intentHash = _checkIntent(data, claimsHash, nonce, notAfterBlock);
 
-        // 5. The verdict must be signed by the current validator.
-        _checkValidator(intentHash, outcome, checkedAtBlock, receiptHash, validatorSig);
+        // 5. The verdict, its tally, and the premises must be signed by the current validator.
+        _checkValidator(intentHash, verdict, premises, validatorSig);
 
         // 6. The verdict must be fresh.
-        _checkAge(checkedAtBlock);
+        _checkAge(verdict.checkedAtBlock);
 
         // 7. FAIL refutes, WAIT needs the owner, PASS continues.
-        bool ownerOverride = _checkOutcome(intentHash, outcome, receiptHash, ownerSig);
+        bool ownerOverride = _checkOutcome(intentHash, verdict, ownerSig);
+
+        // 7a. The signed outcome must be the one the signed tally derives.
+        VerdictRule.requireConsistent(verdict);
+
+        // 7b. Every signed premise must still hold on the venue's book, read now.
+        _reassert(intentHash, premises);
 
         // 8. Consume the nonce before the external call.
         usedNonce[nonce] = true;
@@ -160,7 +178,22 @@ contract KuruGate is Ownable2Step, EIP712, ReentrancyGuard {
         _forward(data);
 
         // 10.
-        emit Executed(intentHash, outcome, receiptHash, ownerOverride);
+        emit Executed(intentHash, verdict.outcome, verdict.receiptHash, ownerOverride);
+    }
+
+    /// @notice What the venue would say about these premises right now. Free to call before spending
+    /// a gas limit.
+    function previewPremises(VerdictRule.Premise[] calldata premises)
+        external
+        view
+        returns (bool heldAll, uint256[] memory observed)
+    {
+        observed = new uint256[](premises.length);
+        heldAll = true;
+        for (uint256 i; i < premises.length; ++i) {
+            observed[i] = _observe(premises[i]);
+            if (!VerdictRule.held(premises[i], observed[i])) heldAll = false;
+        }
     }
 
     /// @notice Owner only: fund the venue's margin account from the gate's own balance, credited to
@@ -251,14 +284,12 @@ contract KuruGate is Ownable2Step, EIP712, ReentrancyGuard {
 
     function _checkValidator(
         bytes32 intentHash,
-        uint8 outcome,
-        uint64 checkedAtBlock,
-        bytes32 receiptHash,
+        VerdictRule.Verdict calldata verdict,
+        VerdictRule.Premise[] calldata premises,
         bytes calldata validatorSig
     ) internal view {
-        bytes32 digest = _hashTypedDataV4(
-            keccak256(abi.encode(VERDICT_TYPEHASH, intentHash, outcome, checkedAtBlock, receiptHash))
-        );
+        bytes32 digest =
+            _hashTypedDataV4(VerdictRule.hashVerdict(intentHash, verdict, VerdictRule.hashPremises(premises)));
         address recovered = ECDSA.recover(digest, validatorSig);
         if (recovered != validator) revert InvalidValidatorSignature(recovered);
     }
@@ -270,12 +301,13 @@ contract KuruGate is Ownable2Step, EIP712, ReentrancyGuard {
         }
     }
 
-    function _checkOutcome(bytes32 intentHash, uint8 outcome, bytes32 receiptHash, bytes calldata ownerSig)
+    function _checkOutcome(bytes32 intentHash, VerdictRule.Verdict calldata verdict, bytes calldata ownerSig)
         internal
         view
         returns (bool ownerOverride)
     {
-        if (outcome == FAIL) revert Refuted(intentHash, receiptHash);
+        uint8 outcome = verdict.outcome;
+        if (outcome == FAIL) revert Refuted(intentHash, verdict.receiptHash);
         if (outcome == WAIT) {
             bytes32 digest = _hashTypedDataV4(keccak256(abi.encode(OVERRIDE_TYPEHASH, intentHash)));
             if (!SignatureChecker.isValidSignatureNow(owner(), digest, ownerSig)) {
@@ -285,6 +317,32 @@ contract KuruGate is Ownable2Step, EIP712, ReentrancyGuard {
         }
         if (outcome != PASS) revert InvalidOutcome(outcome);
         return false;
+    }
+
+    /// @dev One venue read per premise, at this block. Outside its bounds reverts, so a re-assertion
+    /// can only refuse. A subject other than this gate's venue, or a kind the book cannot answer, reverts.
+    function _reassert(bytes32 intentHash, VerdictRule.Premise[] calldata premises) internal {
+        for (uint256 i; i < premises.length; ++i) {
+            VerdictRule.Premise calldata p = premises[i];
+            uint256 observed = _observe(p);
+            if (!VerdictRule.held(p, observed)) {
+                revert VerdictRule.PremiseRefuted(p.subject, p.kind, observed, p.lo, p.hi);
+            }
+            emit PremiseHeld(intentHash, p.subject, p.kind, observed);
+        }
+    }
+
+    function _observe(VerdictRule.Premise calldata p) internal view returns (uint256) {
+        if (p.subject != bytes32(uint256(uint160(venue)))) revert VerdictRule.PremiseSubjectUnsupported(p.subject);
+        if (p.kind == VerdictRule.KIND_BEST_BID_WAD) {
+            (uint256 bestBid,) = IKuruOrderBookView(venue).bestBidAsk();
+            return bestBid;
+        }
+        if (p.kind == VerdictRule.KIND_BEST_ASK_WAD) {
+            (, uint256 bestAsk) = IKuruOrderBookView(venue).bestBidAsk();
+            return bestAsk;
+        }
+        revert VerdictRule.PremiseKindUnsupported(p.kind);
     }
 
     /// @dev Approvals live for one call. Whatever the venue does not pull is un-approved again.
