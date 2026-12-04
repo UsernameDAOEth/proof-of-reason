@@ -65,7 +65,14 @@ import type { Premise } from 'proof-of-reason-engine/premises'
 export const CHAIN_ID = 143
 export const NETWORK = 'eip155:143' as const
 export const VAULT: Address = '0x28900B0B2DDA5d2d61cDF17BE8b7091206a04Bf9'
-export const GATE: Address = '0x8fF582f268aB8E2148B548Aa061c5273bC383120'
+/** The gate deployed in Phase 2B: v1, ruleset REASON-R0. The first receipt names it, and that stays true. */
+export const GATE_V1: Address = '0x8fF582f268aB8E2148B548Aa061c5273bC383120'
+/**
+ * The gate this script talks to. Today that is the v1 gate. On deploy day (docs/DEPLOY_RUNBOOK.md
+ * step 5b) this line names the v2 gate, and it is the only line here that moves: execute reads the
+ * gate's version from the gate, and the tests about the first receipt name GATE_V1.
+ */
+export const GATE: Address = GATE_V1
 export const AGENT: Address = '0x876a294aB4D313798EA44fFdCEC37EA741D792AF'
 export const VALIDATOR: Address = '0xEC37691732204714DDfd024B67F1B7abfcF3FC9E'
 export const MORPHO: Address = '0xD5D960E8C380B724a48AC59E2DfF1b2CB4a1eAee'

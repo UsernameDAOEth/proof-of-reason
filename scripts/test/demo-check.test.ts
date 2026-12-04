@@ -385,6 +385,7 @@ describe('the small pieces', () => {
 import {
   FALSE_RATE_OFFSET_PP,
   GATE,
+  GATE_V1,
   buildCheckBody,
   executeArgs,
   executeRefusal,
@@ -414,7 +415,7 @@ const FIRST_PASS: SavedCheck = {
     notAfterBlock: '107991934',
   },
   signed: {
-    domain: { name: 'Proof of Reason', version: '1', chainId: 143, verifyingContract: GATE },
+    domain: { name: 'Proof of Reason', version: '1', chainId: 143, verifyingContract: GATE_V1 },
     intentHash: '0x45ab90694af77667d82c0b3047611c4ac707b3e3f94cda5cd67aad63735298e3',
     claimsHash: '0x7d51f0fda6b217bf1e6157dcaf2ac34042232510870a3f66f23cc846bfc016f8',
     outcome: 1,
@@ -573,13 +574,13 @@ describe('the three verdicts, through the Worker in process, the observer mocked
 
 describe('the v1 gate, as deployed', () => {
   it('rebuilds the intent hash of the first live PASS under domain version 1, and accepts that verdict', () => {
-    expect(intentHashOf(FIRST_PASS)).toBe(FIRST_PASS.signed.intentHash)
-    expect(verdictMatchesIntent(FIRST_PASS)).toBeNull()
+    expect(intentHashOf(FIRST_PASS, GATE_V1)).toBe(FIRST_PASS.signed.intentHash)
+    expect(verdictMatchesIntent(FIRST_PASS, GATE_V1)).toBeNull()
   })
 
   it('refuses a verdict signed for another domain version, which the v1 gate would reject', () => {
     const v2 = { ...FIRST_PASS, signed: { ...FIRST_PASS.signed, domain: { ...FIRST_PASS.signed.domain, version: '2' } } }
-    expect(verdictMatchesIntent(v2)).toMatch(/domain version 2; the deployed gate is version 1/)
+    expect(verdictMatchesIntent(v2, GATE_V1)).toMatch(/domain version 2; the deployed gate is version 1/)
   })
 
   it('calls execute with the nine flat arguments of the deployed ABI, ownerSig last', () => {
@@ -1100,8 +1101,8 @@ describe('gate v2 (ruleset REASON-R1): the same demo, spoken to a gate that repo
       expect(asV2Gate(saved)).toBeNull()
       expect(asV2Gate(saved, '1')).not.toBeNull()
     }
-    expect(demo.verdictMatchesIntent(FIRST_PASS)).toBeNull()
-    expect(demo.verdictMatchesIntent(FIRST_PASS, GATE, 143, '2')).not.toBeNull()
+    expect(demo.verdictMatchesIntent(FIRST_PASS, GATE_V1)).toBeNull()
+    expect(demo.verdictMatchesIntent(FIRST_PASS, GATE_V1, 143, '2')).not.toBeNull()
     // The live validator constant still guards the default: a test key is not the validator the gate names.
     expect(demo.verdictMatchesIntent(pass, VECTOR_GATE, VECTOR_CHAIN_ID, '2')).toMatch(/not the validator the gate names/)
   })
