@@ -395,9 +395,19 @@ its whole limit. So the gate has `previewPremises`, a free view that returns the
 gate would make, and an agent should refuse before sending if any premise is already refuted:
 `eth_call` `previewPremises`, then `eth_estimateGas` on `execute`, then send with a modest margin.
 
-Noted 2026-12-03: the demo script does not do this yet. scripts/demo-check.ts speaks to the deployed
-v1 gate only (`GATE_DOMAIN_VERSION`, `gateAbi`). Its v2 path, with this preview, has to land before
-the first REASON-R1 execute (docs/DEPLOY_RUNBOOK.md step 5b).
+The demo does this. scripts/demo-check.ts reads the gate's version from the gate (`eip712Domain()`,
+ERC-5267). Against a gate that reports version 2, `execute` calls `previewPremises` first, prints
+each reading beside its signed bounds, and refuses before sending if one is already refuted. After
+the transaction it prints the `PremiseHeld` events from the receipt. Against the deployed v1 gate
+nothing changes: a gate that reports version 1 is spoken to as before.
+
+Added 2026-12-03, before any v2 gate existed, so it is held by a vector and not by a live run. The
+script's v2 ABI is written by hand. contracts/test/fixtures/demo-execute-v2.json is the calldata it
+encodes for a PASS, a FAIL and a WAIT the Worker signs in process under domain version 2
+(scripts/test/demo-vector.ts renders it, `node scripts/gen-demo-vector.ts` writes it), and
+contracts/test/DemoVector.t.sol sends that calldata, byte for byte, to the compiled gate: the PASS
+executes with its `PremiseHeld`, the FAIL reverts `Refuted`, the WAIT needs the owner and executes
+with the override the script signs, and the PASS reverts `PremiseRefuted` once the market has moved.
 
 Each re-asserted Morpho premise is one `market(id)` staticcall: the cold account access plus the
 market struct's storage slots, which sit on one storage page (MIP-8: the first slot read on a page

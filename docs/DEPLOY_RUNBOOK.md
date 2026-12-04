@@ -271,10 +271,10 @@ Expected: 0xD5D960E8C380B724a48AC59E2DfF1b2CB4a1eAee, the keccak of the v2 Verdi
 Move everything that names the gate, in one commit:
 - `worker/wrangler.toml`: `GATE_ADDRESS` = $GATE, then `pnpm exec wrangler deploy` from `worker/`
   (secrets are unchanged: same validator key, same RPC).
-- `scripts/demo-check.ts`: `GATE`, and its v2 path. As of 2026-12-03 the script speaks to the v1
-  gate only: `GATE_DOMAIN_VERSION` is 1 and `gateAbi` is the v1 nine-argument `execute`, so it
-  refuses a version 2 verdict before sending. The v2 `execute` arguments, the `previewPremises`
-  call and the v2 errors have to land, tested, before this step.
+- `scripts/demo-check.ts`: `GATE`. Nothing else: `execute` reads the gate's version from the gate
+  (`eip712Domain()`) and speaks v2 to a gate that reports version 2. It refuses, before sending, a
+  verdict signed under another version than the gate reports, so a worker and a gate that are out
+  of step cost one check and no gas.
 - `scripts/facts.json`: the Gate row, then `node scripts/gen-readme.ts` regenerates README.md, and
   `site/public/index.html` must show the same address (scripts/test/readme.test.ts holds them
   together). Keep the first receipt's row: it names the v1 gate and stays true.

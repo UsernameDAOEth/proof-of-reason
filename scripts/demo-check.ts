@@ -15,6 +15,12 @@
  * holds about 5). Before any payment, `check` eth_calls vault.reallocate from the gate, the vault's
  * allocator, and stops on a revert, decoded by name.
  *
+ * The gate says which version it is. `execute` reads eip712Domain() from the gate at GATE and speaks
+ * that ABI: version 1 is ruleset REASON-R0, the gate deployed in Phase 2B, and version 2 is REASON-R1
+ * (docs/MONAD.md section 13). Against a version 2 gate `execute` first calls previewPremises, a free
+ * view, prints what the chain reads for each premise the verdict carries, and refuses before
+ * sending if one is already refuted. Monad charges the gas limit, so a refusal on chain is paid for.
+ *
  * Keys are read at run time and never stored, printed or logged: AGENT_KEY from
  * contracts/.env.agent, PRIVATE_KEY and RPC_URL from contracts/.env.deploy. RPC_URL in the process
  * environment takes precedence over the file, so a dry run needs no env file at all. Both files are
@@ -38,6 +44,7 @@ import {
   keccak256,
   maxUint256,
   parseAbi,
+  parseEventLogs,
 } from 'viem'
 import type { Account, Address, Hex, LocalAccount, PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
@@ -49,6 +56,8 @@ import { observeAll, viemMorphoReader } from 'proof-of-reason-engine/morpho'
 import type { MarketParams, Observation } from 'proof-of-reason-engine/morpho'
 import type { ClaimV0 } from 'proof-of-reason-engine/claims'
 import { DOMAIN_NAME, intentTypes, overrideTypes } from 'proof-of-reason-engine/sign'
+import { premisesHash } from 'proof-of-reason-engine/premises'
+import type { Premise } from 'proof-of-reason-engine/premises'
 
 // ------------------------------------------------------------------ live facts
 
@@ -114,7 +123,7 @@ export const GAS_MARGIN_DENOMINATOR = 10n
  * The deployed gate is v1, ruleset REASON-R0: EIP712("Proof of Reason", "1") at
  * contracts/src/ReasonGate.sol line 72 as committed in 14ad855, the source deployed in Phase 2B and
  * unchanged up to 43f6c28 (`git show 43f6c28:contracts/src/ReasonGate.sol`). The working tree holds
- * gate v2, which this script does not speak yet. The live
+ * gate v2, which this script speaks once the gate at GATE reports version 2 (gateDomainFor). The live
  * validator signs under this version too. The engine's gateDomain now names the next gate's
  * version, so the v1 domain is spelled out here and hashed with the engine's own Intent and
  * Override types, which v1 and v2 share.
@@ -123,6 +132,18 @@ export const GATE_DOMAIN_VERSION = '1'
 
 export function gateDomainV1(chainId: number = CHAIN_ID, gate: Address = GATE) {
   return { name: DOMAIN_NAME, version: GATE_DOMAIN_VERSION, chainId, verifyingContract: gate } as const
+}
+
+/**
+ * The gate says which version it is: eip712Domain() (ERC-5267) returns the version its verdicts are
+ * signed under. "1" is the gate above. "2" is ruleset REASON-R1 (docs/MONAD.md section 13). execute
+ * reads it from the gate at GATE (readGateVersion) and speaks that ABI, so nothing here is switched
+ * by hand: when GATE names a v2 gate, the v2 path below is the one that runs.
+ */
+export type GateVersion = '1' | '2'
+
+export function gateDomainFor(version: GateVersion, chainId: number = CHAIN_ID, gate: Address = GATE) {
+  return { name: DOMAIN_NAME, version, chainId, verifyingContract: gate } as const
 }
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -168,6 +189,44 @@ export const gateAbi = parseAbi([
   'error OverrideNotAuthorized(bytes32 intentHash)',
   'error InvalidOutcome(uint8 outcome)',
   'error SelectorBlocked(bytes4 selector)',
+])
+
+// Gate v2, ruleset REASON-R1 (contracts/src/ReasonGate.sol in the working tree): the verdict travels
+// as one struct with its tally, the premises travel beside it, and previewPremises is the free view
+// of what the gate would read. The errors are the v1 ones plus the four VerdictRule raises.
+// contracts/test/DemoVector.t.sol replays calldata this ABI encoded against the gate itself.
+export const gateAbiV2 = parseAbi([
+  'struct Tally { uint8 falseCount; uint8 unverifiableCount; uint8 missingCount; uint8 mismatchCount; uint8 violationCount; }',
+  'struct Verdict { uint8 outcome; uint64 checkedAtBlock; bytes32 receiptHash; Tally tally; }',
+  'struct Premise { bytes32 subject; uint8 kind; uint256 lo; uint256 hi; }',
+  'function execute(bytes data, bytes32 claimsHash, uint256 nonce, uint64 notAfterBlock, Verdict verdict, Premise[] premises, bytes validatorSig, bytes ownerSig)',
+  'function previewPremises(Premise[] premises) view returns (bool heldAll, uint256[] observed)',
+  'function maxAgeBlocks() view returns (uint64)',
+  'function usedNonce(uint256 nonce) view returns (bool)',
+  'function owner() view returns (address)',
+  'event Executed(bytes32 indexed intentHash, uint8 outcome, bytes32 receiptHash, bool ownerOverride)',
+  'event PremiseHeld(bytes32 indexed intentHash, bytes32 indexed subject, uint8 kind, uint256 observed)',
+  'error NotAgent(address caller)',
+  'error CalldataTooShort(uint256 length)',
+  'error SelectorNotAllowed(bytes4 selector)',
+  'error NonceUsed(uint256 nonce)',
+  'error IntentExpired(uint64 notAfterBlock, uint256 blockNumber)',
+  'error InvalidValidatorSignature(address recovered)',
+  'error VerdictFromFuture(uint64 checkedAtBlock, uint256 blockNumber)',
+  'error VerdictTooOld(uint64 checkedAtBlock, uint256 blockNumber, uint64 maxAgeBlocks)',
+  'error Refuted(bytes32 intentHash, bytes32 receiptHash)',
+  'error OverrideNotAuthorized(bytes32 intentHash)',
+  'error InvalidOutcome(uint8 outcome)',
+  'error SelectorBlocked(bytes4 selector)',
+  'error OutcomeInconsistent(uint8 signed, uint8 derived)',
+  'error PremiseRefuted(bytes32 subject, uint8 kind, uint256 observed, uint256 lo, uint256 hi)',
+  'error PremiseKindUnsupported(uint8 kind)',
+  'error PremiseSubjectUnsupported(bytes32 subject)',
+])
+
+/** ERC-5267. Both gates implement it through OpenZeppelin's EIP712. */
+export const eip5267Abi = parseAbi([
+  'function eip712Domain() view returns (bytes1 fields, string name, string version, uint256 chainId, address verifyingContract, bytes32 salt, uint256[] extensions)',
 ])
 
 // ------------------------------------------------------------------ env, read at run time only
@@ -575,6 +634,13 @@ export function premiseArgs(premises: SignedPremise[]) {
   return premises.map((p) => ({ subject: p.subject, kind: p.kind, lo: BigInt(p.lo), hi: BigInt(p.hi) }))
 }
 
+/** A verdict as a REASON-R1 validator serves it: the tally, the premisesHash and the premises are there. */
+export type SignedVerdictV2 = SignedVerdict & { tally: SignedTally; premisesHash: Hex; premises: SignedPremise[] }
+
+export function isV2Verdict(signed: SignedVerdict): signed is SignedVerdictV2 {
+  return signed.tally !== undefined && signed.premisesHash !== undefined && signed.premises !== undefined
+}
+
 export type CheckResponse = {
   mandateId: string
   verdict: { outcome: 'PASS' | 'WAIT' | 'FAIL'; failing: unknown[]; missingKinds: string[] }
@@ -644,9 +710,14 @@ export function loadCheck(path: string = LAST_CHECK): SavedCheck {
   return JSON.parse(readFileSync(path, 'utf8')) as SavedCheck
 }
 
-export function intentHashOf(saved: SavedCheck, gate: Address = GATE, chainId = CHAIN_ID): Hex {
+export function intentHashOf(
+  saved: SavedCheck,
+  gate: Address = GATE,
+  chainId = CHAIN_ID,
+  version: GateVersion = '1',
+): Hex {
   return hashTypedData({
-    domain: gateDomainV1(chainId, gate),
+    domain: gateDomainFor(version, chainId, gate),
     types: intentTypes,
     primaryType: 'Intent',
     message: {
@@ -659,12 +730,21 @@ export function intentHashOf(saved: SavedCheck, gate: Address = GATE, chainId = 
   })
 }
 
-/** The verdict must be over exactly the intent that is about to be presented, for the v1 gate. */
-export function verdictMatchesIntent(saved: SavedCheck, gate: Address = GATE, chainId = CHAIN_ID): string | null {
-  if (intentHashOf(saved, gate, chainId).toLowerCase() !== saved.signed.intentHash.toLowerCase()) {
+/**
+ * The verdict must be over exactly the intent that is about to be presented, for the gate it is
+ * presented to. `version` is what that gate reports (readGateVersion). It defaults to the v1 gate.
+ */
+export function verdictMatchesIntent(
+  saved: SavedCheck,
+  gate: Address = GATE,
+  chainId = CHAIN_ID,
+  version: GateVersion = '1',
+  validator: Address = VALIDATOR,
+): string | null {
+  if (intentHashOf(saved, gate, chainId, version).toLowerCase() !== saved.signed.intentHash.toLowerCase()) {
     return 'the saved verdict is not over the saved intent'
   }
-  if (saved.signed.validator.toLowerCase() !== VALIDATOR.toLowerCase()) {
+  if (saved.signed.validator.toLowerCase() !== validator.toLowerCase()) {
     return `the verdict was signed by ${saved.signed.validator}, not the validator the gate names`
   }
   if (
@@ -673,20 +753,35 @@ export function verdictMatchesIntent(saved: SavedCheck, gate: Address = GATE, ch
   ) {
     return 'the verdict is for another gate or another chain'
   }
-  if (saved.signed.domain.version !== GATE_DOMAIN_VERSION) {
-    return `the verdict was signed under domain version ${saved.signed.domain.version}; the deployed gate is version ${GATE_DOMAIN_VERSION}`
+  if (saved.signed.domain.version !== version) {
+    return `the verdict was signed under domain version ${saved.signed.domain.version}; the deployed gate is version ${version}`
+  }
+  if (version === '2') {
+    // The v2 gate hashes the premises it is handed and checks the signature over that hash, so a
+    // premise list that does not hash to what was signed is refused on chain. Refuse it here first.
+    const signed = saved.signed
+    if (!isV2Verdict(signed)) return 'the verdict carries no tally or premises, which a version 2 gate requires'
+    if (premisesHash(premiseArgs(signed.premises) as Premise[]).toLowerCase() !== signed.premisesHash.toLowerCase()) {
+      return 'the served premises do not hash to the premisesHash the validator signed'
+    }
   }
   return null
 }
 
 /**
- * The gate owner's consent to execute a WAIT: EIP-712 Override(bytes32 intentHash) under the v1
- * domain. The gate checks it against owner() (contracts/src/ReasonGate.sol lines 193 and 194 at
- * 43f6c28, the deployed source).
+ * The gate owner's consent to execute a WAIT: EIP-712 Override(bytes32 intentHash) under the gate's
+ * domain, version 1 unless told otherwise. The v1 gate checks it against owner() at
+ * contracts/src/ReasonGate.sol lines 193 and 194 (43f6c28, the deployed source). Gate v2 checks it
+ * the same way, in _checkOutcome.
  */
-export async function signOverride(owner: LocalAccount, intentHash: Hex, gate: Address = GATE): Promise<Hex> {
+export async function signOverride(
+  owner: LocalAccount,
+  intentHash: Hex,
+  gate: Address = GATE,
+  version: GateVersion = '1',
+): Promise<Hex> {
   return owner.signTypedData({
-    domain: gateDomainV1(CHAIN_ID, gate),
+    domain: gateDomainFor(version, CHAIN_ID, gate),
     types: overrideTypes,
     primaryType: 'Override',
     message: { intentHash },
@@ -708,26 +803,70 @@ export function executeArgs(saved: SavedCheck, ownerSig: Hex = '0x') {
   ] as const
 }
 
+/**
+ * The eight arguments of the v2 gate's execute, in order: the verdict as one struct with the tally
+ * the outcome is derived from, then the premises the gate reads back from the chain.
+ */
+export function executeArgsV2(saved: SavedCheck, ownerSig: Hex = '0x') {
+  const signed = saved.signed
+  if (!isV2Verdict(signed)) {
+    throw new Error('the saved verdict carries no tally or premises: it is not a version 2 verdict')
+  }
+  return [
+    saved.intent.data,
+    signed.claimsHash,
+    BigInt(saved.intent.nonce),
+    BigInt(saved.intent.notAfterBlock),
+    {
+      outcome: signed.outcome,
+      checkedAtBlock: BigInt(signed.checkedAtBlock),
+      receiptHash: signed.receiptHash,
+      tally: {
+        falseCount: signed.tally.falseCount,
+        unverifiableCount: signed.tally.unverifiableCount,
+        missingCount: signed.tally.missingCount,
+        mismatchCount: signed.tally.mismatchCount,
+        violationCount: signed.tally.violationCount,
+      },
+    },
+    premiseArgs(signed.premises),
+    signed.signature,
+    ownerSig,
+  ] as const
+}
+
 export type SimulateResult = { reverted: false } | { reverted: true; errorName: string; args: readonly unknown[]; text: string }
 
 /**
  * eth_call of execute from the agent address, so the gate runs every check it would run for real.
- * Nothing is signed and nothing is sent. A revert is decoded by name from the v1 gate's errors.
+ * Nothing is signed and nothing is sent. A revert is decoded by name from the errors of the gate
+ * version given, v1 unless told otherwise.
  */
 export async function simulateExecute(
   client: Pick<PublicClient, 'simulateContract'>,
   saved: SavedCheck,
   ownerSig: Hex = '0x',
   gate: Address = GATE,
+  version: GateVersion = '1',
 ): Promise<SimulateResult> {
   try {
-    await client.simulateContract({
-      address: gate,
-      abi: gateAbi,
-      functionName: 'execute',
-      args: executeArgs(saved, ownerSig),
-      account: AGENT,
-    })
+    if (version === '2') {
+      await client.simulateContract({
+        address: gate,
+        abi: gateAbiV2,
+        functionName: 'execute',
+        args: executeArgsV2(saved, ownerSig),
+        account: AGENT,
+      })
+    } else {
+      await client.simulateContract({
+        address: gate,
+        abi: gateAbi,
+        functionName: 'execute',
+        args: executeArgs(saved, ownerSig),
+        account: AGENT,
+      })
+    }
     return { reverted: false }
   } catch (error) {
     const reverted =
@@ -739,6 +878,87 @@ export async function simulateExecute(
     }
     throw error
   }
+}
+
+// ------------------------------------------------------------------ what the gate says about itself
+
+/** The version the gate's verdicts are signed under, read from the gate itself (ERC-5267). */
+export async function readGateVersion(
+  client: Pick<PublicClient, 'readContract'>,
+  gate: Address = GATE,
+): Promise<GateVersion> {
+  const domain = await client.readContract({ address: gate, abi: eip5267Abi, functionName: 'eip712Domain' })
+  const name = domain[1]
+  const version = domain[2]
+  if (name !== DOMAIN_NAME) {
+    throw new ConfigError(`the contract at ${gate} reports EIP-712 domain name ${JSON.stringify(name)}, not ${JSON.stringify(DOMAIN_NAME)}`)
+  }
+  if (version !== '1' && version !== '2') {
+    throw new ConfigError(`the gate at ${gate} reports EIP-712 domain version ${JSON.stringify(version)}; this script speaks versions 1 and 2`)
+  }
+  return version
+}
+
+export type PremisePreview = {
+  heldAll: boolean
+  rows: { subject: Hex; kind: number; lo: bigint; hi: bigint; observed: bigint; held: boolean }[]
+}
+
+/**
+ * What the v2 gate would read for each premise right now: its own previewPremises, a free view.
+ * Monad charges the gas limit, not the gas used, so a refuted premise is found here and not on chain.
+ */
+export async function previewPremises(
+  client: Pick<PublicClient, 'readContract'>,
+  saved: SavedCheck,
+  gate: Address = GATE,
+): Promise<PremisePreview> {
+  const signed = saved.signed
+  if (!isV2Verdict(signed)) throw new Error('the saved verdict carries no premises: it is not a version 2 verdict')
+  const premises = premiseArgs(signed.premises)
+  const [heldAll, observed] = await client.readContract({
+    address: gate,
+    abi: gateAbiV2,
+    functionName: 'previewPremises',
+    args: [premises],
+  })
+  if (observed.length !== premises.length) {
+    throw new Error(`previewPremises returned ${observed.length} reading(s) for ${premises.length} premise(s)`)
+  }
+  const rows = premises.map((p, i) => {
+    const seen = observed[i]!
+    return { ...p, observed: seen, held: p.lo <= seen && seen <= p.hi }
+  })
+  return { heldAll, rows }
+}
+
+const PREMISE_KINDS: Record<number, string> = {
+  1: 'utilization',
+  2: 'withdrawable liquidity',
+  3: 'best bid',
+  4: 'best ask',
+}
+
+export function premiseName(kind: number): string {
+  return PREMISE_KINDS[kind] ?? `kind ${kind}`
+}
+
+/** A premise reading in words: utilization is WAD, liquidity is USDC atomic units, a Kuru price is 1e18-scaled. */
+export function premiseValue(kind: number, value: bigint): string {
+  if (value === maxUint256) return 'no upper bound'
+  if (kind === 1) return `${(Number(value) / 1e16).toFixed(4)} percent`
+  if (kind === 2) return usdc(value)
+  return value.toString()
+}
+
+/** One line per premise: what the chain reads now, the signed bounds, and whether it holds. */
+export function premiseLines(preview: PremisePreview): string[] {
+  if (preview.rows.length === 0) return ['this verdict carries no premise for the gate to re-read']
+  return preview.rows.map(
+    (r) =>
+      `premise ${premiseName(r.kind)} of ${labelMarket(r.subject)}: the chain reads ${premiseValue(r.kind, r.observed)}, ` +
+      `signed bounds ${premiseValue(r.kind, r.lo)} to ${premiseValue(r.kind, r.hi)}: ${r.held ? 'holds' : 'REFUTED'}`,
+  )
 }
 
 // ------------------------------------------------------------------ the receipt
@@ -980,6 +1200,9 @@ export async function check(options: CheckOptions, deps: CheckDeps = liveCheckDe
   const maxAge = await client.readContract({ address: GATE, abi: gateAbi, functionName: 'maxAgeBlocks' })
   const gateLines = verdictWindowLines(response.verdict.outcome, BigInt(response.signed.checkedAtBlock), BigInt(maxAge))
   line(gateLines.gate)
+  if (response.signed.premises !== undefined && response.verdict.outcome !== 'FAIL') {
+    line(`the gate will re-read ${response.signed.premises.length} premise(s) on chain when it executes`)
+  }
 
   saveCheck({
     savedAt: new Date().toISOString(),
@@ -1024,13 +1247,13 @@ export function executeRefusal(outcome: SavedCheck['outcome'], options: Pick<Exe
 }
 
 /** The gate owner's key, from contracts/.env.deploy, checked against owner() read live. Never printed. */
-async function ownerOverride(client: PublicClient, intentHash: Hex): Promise<Hex> {
+async function ownerOverride(client: PublicClient, intentHash: Hex, version: GateVersion): Promise<Hex> {
   const owner = privateKeyToAccount(requireKey(readEnv('contracts/.env.deploy'), 'PRIVATE_KEY', 'contracts/.env.deploy'))
   const gateOwner = await client.readContract({ address: GATE, abi: gateAbi, functionName: 'owner' })
   if (owner.address.toLowerCase() !== gateOwner.toLowerCase()) {
     throw new ConfigError(`PRIVATE_KEY in contracts/.env.deploy is ${owner.address}, but the gate owner is ${gateOwner}`)
   }
-  const signature = await signOverride(owner, intentHash)
+  const signature = await signOverride(owner, intentHash, GATE, version)
   line(`owner ${owner.address} signs Override(${intentHash})`)
   return signature
 }
@@ -1039,7 +1262,14 @@ export async function execute(options: ExecuteOptions): Promise<void> {
   const saved = loadCheck()
   const client = publicClientFor(rpcUrl())
 
-  const mismatch = verdictMatchesIntent(saved)
+  const version = await readGateVersion(client)
+  line(`gate ${GATE} reports domain version ${version}`)
+  if (saved.signed.domain.version !== version) {
+    throw new Error(
+      `the verdict was signed under domain version ${saved.signed.domain.version}; the gate at ${GATE} reports version ${version}. The validator and the gate are out of step: nothing to execute.`,
+    )
+  }
+  const mismatch = verdictMatchesIntent(saved, GATE, CHAIN_ID, version)
   if (mismatch !== null) throw new Error(mismatch)
   line(`saved verdict ${saved.outcome} for intent ${saved.signed.intentHash}`)
 
@@ -1073,6 +1303,14 @@ export async function execute(options: ExecuteOptions): Promise<void> {
   const before = await vaultPositions(client, head)
   printPositions('before', before)
 
+  // A v2 gate re-reads the premises itself. Ask it what it would read, before any key is read.
+  let refuted = false
+  if (version === '2') {
+    const preview = await previewPremises(client, saved)
+    for (const text of premiseLines(preview)) line(text)
+    refuted = !preview.heldAll
+  }
+
   if (options.dryRun) {
     line('dry run: nothing signed, nothing sent')
     line(`would call ${GATE}.execute with nonce ${saved.intent.nonce}, outcome ${saved.signed.outcome}${options.ownerSig ? ', with an owner override' : ''}`)
@@ -1080,11 +1318,17 @@ export async function execute(options: ExecuteOptions): Promise<void> {
     return
   }
 
-  const ownerSig: Hex = options.ownerSig ? await ownerOverride(client, saved.signed.intentHash) : '0x'
+  if (refuted && !options.simulate) {
+    throw new Error(
+      'the chain already refutes a premise of this verdict: the gate would revert PremiseRefuted and the gas limit would be spent. Run check again. Add --simulate to see the revert without sending.',
+    )
+  }
+
+  const ownerSig: Hex = options.ownerSig ? await ownerOverride(client, saved.signed.intentHash, version) : '0x'
 
   if (options.simulate) {
     line(`simulating ${GATE}.execute as the agent ${AGENT}: eth_call, nothing signed by the agent, nothing sent`)
-    const result = await simulateExecute(client, saved, ownerSig)
+    const result = await simulateExecute(client, saved, ownerSig, GATE, version)
     if (result.reverted) line(`the gate reverts: ${result.text}`)
     else line('the gate would accept this call. Nothing was sent.')
     return
@@ -1093,27 +1337,45 @@ export async function execute(options: ExecuteOptions): Promise<void> {
   const agentKey = requireKey(readEnv('contracts/.env.agent'), 'AGENT_KEY', 'contracts/.env.agent')
   const agent = privateKeyToAccount(agentKey)
   const wallet = createWalletClient({ account: agent, chain: monad, transport: http(rpcUrl(), { batch: false }) })
-  const args = executeArgs(saved, ownerSig)
 
-  const estimate = await client.estimateContractGas({
-    address: GATE,
-    abi: gateAbi,
-    functionName: 'execute',
-    args,
-    account: agent,
-  })
+  // The same two calls for either gate, each with that gate's ABI and arguments.
+  let estimate: bigint
+  let send: (gas: bigint) => Promise<Hex>
+  if (version === '2') {
+    const args = executeArgsV2(saved, ownerSig)
+    estimate = await client.estimateContractGas({
+      address: GATE,
+      abi: gateAbiV2,
+      functionName: 'execute',
+      args,
+      account: agent,
+    })
+    send = (gas) => wallet.writeContract({ address: GATE, abi: gateAbiV2, functionName: 'execute', args, gas })
+  } else {
+    const args = executeArgs(saved, ownerSig)
+    estimate = await client.estimateContractGas({
+      address: GATE,
+      abi: gateAbi,
+      functionName: 'execute',
+      args,
+      account: agent,
+    })
+    send = (gas) => wallet.writeContract({ address: GATE, abi: gateAbi, functionName: 'execute', args, gas })
+  }
   const gas = withMargin(estimate)
   line(`execute: estimate ${estimate}, sending with gas ${gas}`)
-  const hash = await wallet.writeContract({
-    address: GATE,
-    abi: gateAbi,
-    functionName: 'execute',
-    args,
-    gas,
-  })
+  const hash = await send(gas)
   line(`execute tx ${hash}`)
   const receipt = await client.waitForTransactionReceipt({ hash })
   line(`execute status ${receipt.status} in block ${receipt.blockNumber}, gas used ${receipt.gasUsed}`)
+  if (version === '2') {
+    // The chain's own readings, from the execution transaction's logs.
+    for (const log of parseEventLogs({ abi: gateAbiV2, logs: receipt.logs, eventName: 'PremiseHeld' })) {
+      line(
+        `PremiseHeld: ${premiseName(log.args.kind)} of ${labelMarket(log.args.subject)}, the chain read ${premiseValue(log.args.kind, log.args.observed)}`,
+      )
+    }
+  }
 
   const after = await vaultPositions(client, receipt.blockNumber)
   printPositions('after', after)

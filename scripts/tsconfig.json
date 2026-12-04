@@ -20,6 +20,7 @@
   },
   "include": [
     "demo-check.ts",
+    "gen-demo-vector.ts",
     "gen-registration.ts",
     "verify-receipt.ts",
     "test"
