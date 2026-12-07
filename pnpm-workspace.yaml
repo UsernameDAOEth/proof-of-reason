@@ -14,7 +14,9 @@ allowBuilds:
   rescript: true
   workerd: true
 # Security: Dependabot alerts on transitive deps, patched within the same major.
-# undici via wrangler > miniflare (pins 7.29.0); ws via envio > viem@2.21.0 (pins 8.17.1).
+# undici via wrangler > miniflare (pins 7.29.0); ws via envio > viem@2.21.0 (pins 8.17.1);
+# fast-uri via worker > @x402/hono > @x402/extensions > ajv (pins 3.1.8).
 overrides:
   "undici@>=7.0.0 <7.29.1": 7.29.1
-  "ws@>=8.0.0 <8.21.0": 8.21.0
+  "ws@>=8.0.0 <8.23.1": 8.23.1
+  "fast-uri@>=3.0.0 <3.1.9": 3.1.9
