@@ -341,3 +341,72 @@ export function checkBody(overrides: Record<string, unknown> = {}) {
     ...overrides,
   }
 }
+
+/** A MetaMorpho vault routes through at most 30 markets (MAX_QUEUE_LENGTH), so a reallocate touches at most 30. */
+export const MAX_VAULT_MARKETS = 30
+
+/**
+ * The largest request a real agent can send: a reallocate across all 30 markets of a vault, with
+ * every claim kind for every market (rate on both sides, utilization, liquidity, identity), the
+ * 30-market calldata, and an optional verbatim sourceSpan on each claim. Valid under the schema; the
+ * markets are not the demo markets, so it reaches the 402 step but would not pass the mandate.
+ */
+export function largestRealBody(options: { sourceSpan?: string | null } = {}) {
+  const sourceSpan = options.sourceSpan ?? null
+  const markets = Array.from({ length: MAX_VAULT_MARKETS }, (_, i) => `0x${(i + 1).toString(16).padStart(64, '0')}`)
+  const params = PARAMS[MARKET_A]!
+  const assetsOf = (i: number) => (i === MAX_VAULT_MARKETS - 1 ? maxUint256 : BigInt(i + 1) * 1_000_000n)
+  const data = encodeFunctionData({
+    abi: vaultAbi,
+    functionName: 'reallocate',
+    args: [markets.map((_, i) => ({ marketParams: params, assets: assetsOf(i) }))],
+  })
+  const claims = markets.flatMap((market, i) => [
+    {
+      id: `rs${i}`,
+      kind: 'rate',
+      sourceSpan,
+      market,
+      side: 'supply',
+      valuePct: 4.9,
+      basis: 'APY',
+      compounding: 'continuous',
+      window: { type: 'median', blocks: 20 },
+      tolerancePp: 0.1,
+    },
+    {
+      id: `rb${i}`,
+      kind: 'rate',
+      sourceSpan,
+      market,
+      side: 'borrow',
+      valuePct: 6.2,
+      basis: 'APR',
+      compounding: 'continuous',
+      window: { type: 'instant' },
+      tolerancePp: 0.1,
+    },
+    { id: `u${i}`, kind: 'utilization', sourceSpan, market, valuePct: 89.5, tolerancePp: 0.5 },
+    { id: `l${i}`, kind: 'liquidity', sourceSpan, market, minWithdrawable: '4000000' },
+    {
+      id: `i${i}`,
+      kind: 'identity',
+      sourceSpan,
+      market,
+      loanToken: params.loanToken,
+      collateralToken: params.collateralToken,
+      oracle: params.oracle,
+      irm: params.irm,
+      lltv: params.lltv.toString(),
+    },
+  ])
+  return {
+    intent: { vault: VAULT, data, nonce: '1', notAfterBlock: (HEAD + 50n).toString() },
+    action: {
+      fn: 'reallocate',
+      allocations: markets.map((market, i) => ({ market, assets: assetsOf(i).toString() })),
+    },
+    claims,
+    mandateId: 'demo-usdc-v1',
+  }
+}
