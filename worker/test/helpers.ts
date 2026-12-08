@@ -342,7 +342,11 @@ export function checkBody(overrides: Record<string, unknown> = {}) {
   }
 }
 
-/** A MetaMorpho vault routes through at most 30 markets (MAX_QUEUE_LENGTH), so a reallocate touches at most 30. */
+/**
+ * A MetaMorpho vault enables at most 30 markets (ConstantsLib.MAX_QUEUE_LENGTH in
+ * morpho-org/metamorpho-v1.1) and reallocate only accepts enabled markets, so a reallocate that
+ * names each market once touches at most 30.
+ */
 export const MAX_VAULT_MARKETS = 30
 
 /**

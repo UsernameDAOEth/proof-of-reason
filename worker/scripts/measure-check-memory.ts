@@ -1,7 +1,8 @@
-// Measures the memory one POST /check body costs the worker before any payment is asked for. Each
-// case runs alone in its own process, and the young generation is sized so the garbage collector
-// stays out of the way, so the figure is what the request allocated (garbage included), not what
-// survived. A Cloudflare isolate is limited to 128 MB, and one isolate serves many requests at once.
+// Measures the memory one POST /check body costs the worker before any payment is asked for: the
+// numbers behind the request limits in src/config.ts. Each case runs alone in its own process, and
+// the young generation is sized so the garbage collector stays out of the way, so the figure is
+// what the request allocated (garbage included), not what survived. A Cloudflare isolate is
+// limited to 128 MB, and one isolate serves many requests at once.
 //
 // Usage: node scripts/measure-check-memory.ts          every case, one process each
 //        node scripts/measure-check-memory.ts <case>   one case, in this process
@@ -9,6 +10,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { createApp } from '../src/app.ts'
+import { MAX_ALLOCATIONS, MAX_CLAIMS } from '../src/config.ts'
 import { MANDATES } from '../src/mandates.ts'
 import { FakeFacilitator, FakeReader, MemoryStore, PAY_TO, checkDeps, largestRealBody } from '../test/helpers.ts'
 
@@ -18,6 +20,10 @@ function repeated(open: string, element: string, close: string, bytes: number): 
   return open + Array.from({ length: count }, () => element).join(',') + close
 }
 
+// A rate claim with every field the wrong type: the most issues one claim can raise.
+const WRONG_RATE_CLAIM =
+  '{"id":1,"kind":"rate","sourceSpan":1,"market":1,"side":1,"valuePct":"x","basis":1,"compounding":1,"window":1,"tolerancePp":"x"}'
+
 const DECISION = '{"id":"d1","kind":"decision","sourceSpan":null,"answer":"buy","allowedValues":['
 
 const CASES: Record<string, () => string> = {
@@ -26,6 +32,13 @@ const CASES: Record<string, () => string> = {
   'empty-claims-128k': () => repeated('{"claims":[', '{}', ']}', 131_072),
   'empty-allocations-128k': () => repeated('{"action":{"fn":"reallocate","allocations":[', '{}', ']}}', 131_072),
   'empty-strings-128k': () => repeated(`{"claims":[${DECISION}`, '""', '],"probability":0.7,"minProbability":0.6}]}', 131_072),
+  // The most work a body can make the schema do inside the limits: as many failing elements as the
+  // caps allow in each list, and claims that fail on every field.
+  'empty-allocations-at-cap': () =>
+    `{"action":{"fn":"reallocate","allocations":[${Array.from({ length: MAX_ALLOCATIONS }, () => '{}').join(',')}]}}`,
+  'empty-claims-at-cap': () => `{"claims":[${Array.from({ length: MAX_CLAIMS }, () => '{}').join(',')}]}`,
+  'wrong-types-at-cap': () =>
+    `{"claims":[${Array.from({ length: MAX_CLAIMS }, () => WRONG_RATE_CLAIM).join(',')}]}`,
   // What a real agent sends at the most: 30 markets, every claim kind, tx data.
   'largest-real-request': () => JSON.stringify(largestRealBody({ sourceSpan: 'the pool pays a steady supply rate' })),
 }

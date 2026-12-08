@@ -1,4 +1,5 @@
 import { Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
 import { cors } from 'hono/cors'
 import type { Context } from 'hono'
 import { paymentMiddleware, x402ResourceServer } from '@x402/hono'
@@ -8,10 +9,10 @@ import type { Address } from 'viem'
 import type { Mandate } from 'proof-of-reason-engine/claims'
 import { SchemaError, TYPED_DECISION_KINDS, isTypedDecisionMandate } from 'proof-of-reason-engine/claims'
 import { canonicalJson } from 'proof-of-reason-engine/receipt'
-import { CheckRequestV0 } from './body.ts'
+import { CheckRequestV0, shapeProblem } from './body.ts'
 import { HttpError, runCheck } from './check.ts'
 import type { CheckDeps } from './check.ts'
-import { NETWORK, PRICE_ATOMIC, USDC, USDC_EIP712 } from './config.ts'
+import { MAX_BODY_BYTES, MAX_ISSUES_LISTED, NETWORK, PRICE_ATOMIC, USDC, USDC_EIP712 } from './config.ts'
 
 /** The subset of a Workers KV namespace the app uses. */
 export interface ReceiptStore {
@@ -32,7 +33,7 @@ type Vars = { Variables: { checkRequest: CheckRequestV0; mandate: Mandate } }
 
 const INTENT_HASH = /^0x[0-9a-f]{64}$/
 
-function json(c: Context, value: unknown, status: 200 | 400 | 404 | 422 | 500 | 503 = 200) {
+function json(c: Context, value: unknown, status: 200 | 400 | 404 | 413 | 422 | 500 | 503 = 200) {
   return c.body(canonicalJson(value), status, { 'content-type': 'application/json; charset=utf-8' })
 }
 
@@ -73,6 +74,13 @@ export function createApp(deps: AppDeps) {
     }),
   )
 
+  // Cap the body before anything reads it: a declared Content-Length is checked up front, and a
+  // body sent without one is counted as it streams in and dropped at the cap. Refused for free.
+  const capBody = bodyLimit({
+    maxSize: MAX_BODY_BYTES,
+    onError: (c) => json(c, { error: `request body exceeds ${MAX_BODY_BYTES} bytes` }, 413),
+  })
+
   // Validate before payment: a malformed request is refused for free and never charged.
   const validate = async (c: Context<Vars>, next: () => Promise<void>) => {
     let body: unknown
@@ -81,10 +89,16 @@ export function createApp(deps: AppDeps) {
     } catch {
       return json(c, { error: 'body must be JSON' }, 400)
     }
+    // Before the schema: a body inside the byte cap can still make a failing parse allocate far
+    // more than its own size, so one with too many claims or values never reaches it.
+    const problem = shapeProblem(body)
+    if (problem !== null) return json(c, { error: 'invalid check request', issues: [problem] }, 400)
     const parsed = CheckRequestV0.safeParse(body)
     if (!parsed.success) {
-      const issues = parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`)
-      return json(c, { error: 'invalid check request', issues }, 400)
+      const all = parsed.error.issues
+      const issues = all.slice(0, MAX_ISSUES_LISTED).map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`)
+      const moreIssues = all.length - issues.length
+      return json(c, { error: 'invalid check request', issues, ...(moreIssues > 0 ? { moreIssues } : {}) }, 400)
     }
     const mandate = deps.mandates[parsed.data.mandateId]
     if (mandate === undefined) return json(c, { error: `unknown mandate ${parsed.data.mandateId}` }, 404)
@@ -105,7 +119,7 @@ export function createApp(deps: AppDeps) {
     await next()
   }
 
-  app.post('/check', validate, paymentMiddleware(paymentRoutes(deps.payTo), server), async (c) => {
+  app.post('/check', capBody, validate, paymentMiddleware(paymentRoutes(deps.payTo), server), async (c) => {
     const result = await runCheck(c.get('checkRequest'), c.get('mandate'), deps.checkDeps())
     await deps.receipts.put(result.signed.intentHash, result.receiptJson)
     return json(c, {
