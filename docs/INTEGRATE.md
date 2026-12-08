@@ -138,9 +138,15 @@ A `200` carries:
 | `receipt` | The full document, also served at `GET /receipts/{signed.intentHash}` |
 | `receipt.registry.tx` | The validation registry write, or `error` saying why there was none |
 
-Errors: `400` malformed or wrong claim family for the mandate, `404` unknown mandate, `422` prose
-without typed claims (no extractor is configured on the hosted validator), `503` chain state
-unavailable. No payment settles on a `503`.
+Errors: `400` malformed or wrong claim family for the mandate, `404` unknown mandate, `413` body over
+131072 bytes, `422` prose without typed claims (no extractor is configured on the hosted validator),
+`503` chain state unavailable. No payment settles on a `503`.
+
+Limits, all refused before payment is asked for, so a refusal costs nothing: a body of at most 131072
+bytes, at most 256 claims, at most 64 allocations in a `reallocate`, and at most 4608 JSON values in
+the whole body. A vault routes through at most 30 markets, so a `reallocate` that names every market
+with every claim kind on both rate sides carries 150 claims and about 74 KB with a 160 character
+`sourceSpan` on each. A `400` lists the first 20 issues and a `moreIssues` count for the rest.
 
 ## 4. Execute, inside the window
 
