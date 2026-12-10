@@ -99,7 +99,19 @@ describe('pipeline on the fixture market', () => {
       outcome: OUTCOME_CODE[verdict.outcome],
       checkedAtBlock: PINNED_BLOCK,
       receiptHash: receiptHash(receipt),
+      // REASON-R1: the tally and the premises hash travel inside the signature, from the receipt.
+      tally: receipt.verdict.tally,
+      premisesHash: receipt.verdict.premisesHash,
     }
+    expect(receipt.verdict.tally).toEqual({
+      falseCount: 0,
+      unverifiableCount: 0,
+      missingCount: 0,
+      mismatchCount: 0,
+      violationCount: 0,
+    })
+    // The liquidity floor is the one premise the chain re-asserts; the rate claim stays off chain.
+    expect(receipt.premises.map((p) => p.kind)).toEqual([2])
     const signature = await signVerdict(account, domain, message)
     const recovered = await recoverTypedDataAddress({
       domain,

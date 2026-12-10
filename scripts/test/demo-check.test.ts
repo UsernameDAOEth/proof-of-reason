@@ -385,6 +385,7 @@ describe('the small pieces', () => {
 import {
   FALSE_RATE_OFFSET_PP,
   GATE,
+  GATE_V1,
   buildCheckBody,
   executeArgs,
   executeRefusal,
@@ -414,7 +415,7 @@ const FIRST_PASS: SavedCheck = {
     notAfterBlock: '107991934',
   },
   signed: {
-    domain: { name: 'Proof of Reason', version: '1', chainId: 143, verifyingContract: GATE },
+    domain: { name: 'Proof of Reason', version: '1', chainId: 143, verifyingContract: GATE_V1 },
     intentHash: '0x45ab90694af77667d82c0b3047611c4ac707b3e3f94cda5cd67aad63735298e3',
     claimsHash: '0x7d51f0fda6b217bf1e6157dcaf2ac34042232510870a3f66f23cc846bfc016f8',
     outcome: 1,
@@ -573,13 +574,13 @@ describe('the three verdicts, through the Worker in process, the observer mocked
 
 describe('the v1 gate, as deployed', () => {
   it('rebuilds the intent hash of the first live PASS under domain version 1, and accepts that verdict', () => {
-    expect(intentHashOf(FIRST_PASS)).toBe(FIRST_PASS.signed.intentHash)
-    expect(verdictMatchesIntent(FIRST_PASS)).toBeNull()
+    expect(intentHashOf(FIRST_PASS, GATE_V1)).toBe(FIRST_PASS.signed.intentHash)
+    expect(verdictMatchesIntent(FIRST_PASS, GATE_V1)).toBeNull()
   })
 
   it('refuses a verdict signed for another domain version, which the v1 gate would reject', () => {
     const v2 = { ...FIRST_PASS, signed: { ...FIRST_PASS.signed, domain: { ...FIRST_PASS.signed.domain, version: '2' } } }
-    expect(verdictMatchesIntent(v2)).toMatch(/domain version 2; the deployed gate is version 1/)
+    expect(verdictMatchesIntent(v2, GATE_V1)).toMatch(/domain version 2; the deployed gate is version 1/)
   })
 
   it('calls execute with the nine flat arguments of the deployed ABI, ownerSig last', () => {
@@ -1007,5 +1008,269 @@ describe('check, end to end with the observer, the RPC and the payment mocked', 
     expect(preflighted.map((c) => c.data)).toEqual([body.intent.data])
     expect(chain.calls.some((c) => c.to.toLowerCase() === MORPHO.toLowerCase())).toBe(true)
     log.mockRestore()
+  })
+})
+
+// ------------------------------------------------------------------ gate v2 (ruleset REASON-R1)
+
+import * as V from 'viem'
+import * as engineSign from 'proof-of-reason-engine/sign'
+import { premisesHash as enginePremisesHash } from 'proof-of-reason-engine/premises'
+import * as demo from '../demo-check.ts'
+import {
+  VECTOR_CHAIN_ID,
+  VECTOR_GATE,
+  VECTOR_PATH,
+  renderDemoVector,
+  vectorOwner,
+  vectorTakes,
+  vectorValidator,
+} from './demo-vector.ts'
+
+describe('gate v2 (ruleset REASON-R1): the same demo, spoken to a gate that reports version 2', () => {
+  // The PASS, the FAIL and the WAIT the Worker serves in process under domain version 2.
+  const takes = vectorTakes()
+
+  const EXECUTE_V2 =
+    'execute(bytes,bytes32,uint256,uint64,(uint8,uint64,bytes32,(uint8,uint8,uint8,uint8,uint8)),(bytes32,uint8,uint256,uint256)[],bytes,bytes)'
+  const PREVIEW = 'previewPremises((bytes32,uint8,uint256,uint256)[])'
+
+  /** A node that answers eth_call by function selector and records what it was asked. */
+  function clientAnswering(answers: Record<string, Hex>) {
+    const calls: { to: string; data: Hex }[] = []
+    const client = createPublicClient({
+      chain: monad,
+      transport: custom({
+        async request({ method, params }) {
+          if (method !== 'eth_call') throw new Error(`unexpected ${method}`)
+          const [tx] = params as [{ to: string; data: Hex }]
+          calls.push(tx)
+          const answer = answers[tx.data.slice(0, 10)]
+          if (answer === undefined) throw new Error(`unexpected call ${tx.data.slice(0, 10)}`)
+          return answer
+        },
+      }, { retryCount: 0 }),
+    })
+    return { client, calls }
+  }
+
+  const asV2Gate = (saved: SavedCheck, version: '1' | '2' = '2') =>
+    demo.verdictMatchesIntent(saved, VECTOR_GATE, VECTOR_CHAIN_ID, version, vectorValidator.address)
+
+  it('renders the fixture Foundry replays against the gate, byte for byte', async () => {
+    expect(readFileSync(VECTOR_PATH, 'utf8')).toBe(await renderDemoVector())
+  })
+
+  it('carries the selectors of the Solidity signatures, struct for struct', () => {
+    const fn = (name: string) => demo.gateAbiV2.find((x) => x.type === 'function' && x.name === name)!
+    expect(toFunctionSelector(fn('execute') as never)).toBe(toFunctionSelector(EXECUTE_V2))
+    expect(toFunctionSelector(fn('previewPremises') as never)).toBe(toFunctionSelector(PREVIEW))
+  })
+
+  it('reads the version from the gate itself, and refuses a contract it does not speak to', async () => {
+    const selector = toFunctionSelector('eip712Domain()')
+    const gateSaying = (name: string, version: string) =>
+      clientAnswering({
+        [selector]: V.encodeFunctionResult({
+          abi: demo.eip5267Abi,
+          functionName: 'eip712Domain',
+          result: ['0x0f', name, version, 143n, VECTOR_GATE, V.zeroHash, []],
+        }),
+      })
+    const v1 = gateSaying('Proof of Reason', '1')
+    expect(await demo.readGateVersion(v1.client, VECTOR_GATE)).toBe('1')
+    expect(v1.calls.map((c) => c.to.toLowerCase())).toEqual([VECTOR_GATE.toLowerCase()])
+    expect(await demo.readGateVersion(gateSaying('Proof of Reason', '2').client, VECTOR_GATE)).toBe('2')
+    await expect(demo.readGateVersion(gateSaying('Proof of Reason', '3').client, VECTOR_GATE)).rejects.toThrow(
+      /domain version "3"; this script speaks versions 1 and 2/,
+    )
+    await expect(demo.readGateVersion(gateSaying('Some Other Gate', '2').client, VECTOR_GATE)).rejects.toThrow(
+      /domain name "Some Other Gate"/,
+    )
+  })
+
+  it('accepts a version 2 verdict for a version 2 gate only, and the first live PASS for version 1 only', async () => {
+    const { pass, fail, wait } = await takes
+    for (const saved of [pass, fail, wait]) {
+      expect(saved.signed.domain).toEqual({
+        name: 'Proof of Reason',
+        version: '2',
+        chainId: VECTOR_CHAIN_ID,
+        verifyingContract: VECTOR_GATE,
+      })
+      expect(asV2Gate(saved)).toBeNull()
+      expect(asV2Gate(saved, '1')).not.toBeNull()
+    }
+    expect(demo.verdictMatchesIntent(FIRST_PASS, GATE_V1)).toBeNull()
+    expect(demo.verdictMatchesIntent(FIRST_PASS, GATE_V1, 143, '2')).not.toBeNull()
+    // The live validator constant still guards the default: a test key is not the validator the gate names.
+    expect(demo.verdictMatchesIntent(pass, VECTOR_GATE, VECTOR_CHAIN_ID, '2')).toMatch(/not the validator the gate names/)
+  })
+
+  it('sends exactly what the validator signed: the eight arguments recover to the validator', async () => {
+    const { pass, fail, wait } = await takes
+    for (const saved of [pass, fail, wait]) {
+      const args = demo.executeArgsV2(saved)
+      expect(args).toHaveLength(8)
+      const [data, claimsHash, nonce, notAfterBlock, verdict, premises, signature, ownerSig] = args
+      expect([data, claimsHash, nonce, notAfterBlock, ownerSig]).toEqual([
+        saved.intent.data,
+        saved.signed.claimsHash,
+        BigInt(saved.intent.nonce),
+        BigInt(saved.intent.notAfterBlock),
+        '0x',
+      ])
+      const signer = await V.recoverTypedDataAddress({
+        domain: demo.gateDomainFor('2', VECTOR_CHAIN_ID, VECTOR_GATE),
+        types: engineSign.verdictTypes,
+        primaryType: 'Verdict',
+        message: {
+          intentHash: demo.intentHashOf(saved, VECTOR_GATE, VECTOR_CHAIN_ID, '2'),
+          outcome: verdict.outcome,
+          checkedAtBlock: verdict.checkedAtBlock,
+          receiptHash: verdict.receiptHash,
+          tally: verdict.tally,
+          premisesHash: enginePremisesHash(premises as never),
+        },
+        signature,
+      })
+      expect(signer).toBe(vectorValidator.address)
+    }
+    expect(demo.executeArgsV2(pass)[4]).toMatchObject({ outcome: 1, checkedAtBlock: HEAD - 2n })
+    expect(demo.executeArgsV2(pass)[5]).toHaveLength(1)
+    expect(demo.executeArgsV2(fail)[4].tally).toMatchObject({ falseCount: 1, missingCount: 0 })
+    expect(demo.executeArgsV2(wait)[4].tally).toMatchObject({ falseCount: 0, missingCount: 1 })
+    expect(demo.executeArgsV2(wait)[5]).toEqual([])
+    expect(demo.executeArgsV2(wait, '0xabcd')[7]).toBe('0xabcd')
+    expect(() => demo.executeArgsV2(FIRST_PASS)).toThrow(/not a version 2 verdict/)
+  })
+
+  it('puts every field in the slot the Solidity structs give it, read back without the script\'s field names', async () => {
+    const { pass } = await takes
+    const marked = structuredClone(pass)
+    marked.signed.tally = { falseCount: 1, unverifiableCount: 2, missingCount: 3, mismatchCount: 4, violationCount: 5 }
+    const data = V.encodeFunctionData({ abi: demo.gateAbiV2, functionName: 'execute', args: demo.executeArgsV2(marked, '0xabcd') })
+    // The same layout written positionally, as contracts/src/VerdictRule.sol declares the structs:
+    // Verdict(outcome, checkedAtBlock, receiptHash, Tally(false, unverifiable, missing, mismatch, violation)),
+    // Premise(subject, kind, lo, hi).
+    const decoded = V.decodeAbiParameters(
+      V.parseAbiParameters(
+        'bytes, bytes32, uint256, uint64, (uint8, uint64, bytes32, (uint8, uint8, uint8, uint8, uint8)), (bytes32, uint8, uint256, uint256)[], bytes, bytes',
+      ),
+      `0x${data.slice(10)}`,
+    )
+    expect(decoded[4]).toEqual([1, HEAD - 2n, pass.signed.receiptHash, [1, 2, 3, 4, 5]])
+    expect(decoded[5]).toEqual([[MARKET_B.id, 2, BigInt(pass.signed.premises![0]!.lo), maxUint256]])
+    expect([decoded[0], decoded[1], decoded[2], decoded[3], decoded[6], decoded[7]]).toEqual([
+      pass.intent.data,
+      pass.signed.claimsHash,
+      42n,
+      BigInt(pass.intent.notAfterBlock),
+      pass.signed.signature,
+      '0xabcd',
+    ])
+  })
+
+  it('refuses a widened or dropped premise before sending, as the gate would on chain', async () => {
+    const { pass } = await takes
+    const widened = structuredClone(pass)
+    widened.signed.premises![0]!.lo = '0'
+    expect(asV2Gate(widened)).toMatch(/do not hash to the premisesHash the validator signed/)
+    const dropped = structuredClone(pass)
+    dropped.signed.premises = []
+    expect(asV2Gate(dropped)).toMatch(/do not hash to the premisesHash the validator signed/)
+    const stripped = structuredClone(pass)
+    delete stripped.signed.tally
+    expect(asV2Gate(stripped)).toMatch(/no tally or premises, which a version 2 gate requires/)
+  })
+
+  it('asks the gate what it would read, and says in words whether each premise holds', async () => {
+    const { pass, wait } = await takes
+    const selector = toFunctionSelector(PREVIEW)
+    const gateReading = (heldAll: boolean, observed: bigint[]) =>
+      clientAnswering({
+        [selector]: V.encodeFunctionResult({ abi: demo.gateAbiV2, functionName: 'previewPremises', result: [heldAll, observed] }),
+      })
+    const floor = BigInt(pass.signed.premises![0]!.lo)
+
+    const holding = gateReading(true, [floor + 1n])
+    const held = await demo.previewPremises(holding.client, pass, VECTOR_GATE)
+    expect(held.heldAll).toBe(true)
+    expect(held.rows).toEqual([
+      { subject: MARKET_B.id, kind: 2, lo: floor, hi: maxUint256, observed: floor + 1n, held: true },
+    ])
+    expect(holding.calls.map((c) => c.to.toLowerCase())).toEqual([VECTOR_GATE.toLowerCase()])
+    expect(demo.premiseLines(held)).toEqual([
+      `premise withdrawable liquidity of market B ${MARKET_B.id}: the chain reads ${usdc(floor + 1n)}, signed bounds ${usdc(floor)} to no upper bound: holds`,
+    ])
+
+    const refuted = await demo.previewPremises(gateReading(false, [floor - 1n]).client, pass, VECTOR_GATE)
+    expect(refuted.heldAll).toBe(false)
+    expect(refuted.rows[0]).toMatchObject({ observed: floor - 1n, held: false })
+    expect(demo.premiseLines(refuted)[0]).toMatch(/: REFUTED$/)
+
+    const none = await demo.previewPremises(gateReading(true, []).client, wait, VECTOR_GATE)
+    expect(none).toEqual({ heldAll: true, rows: [] })
+    expect(demo.premiseLines(none)).toEqual(['this verdict carries no premise for the gate to re-read'])
+
+    await expect(demo.previewPremises(gateReading(true, []).client, pass, VECTOR_GATE)).rejects.toThrow(
+      /0 reading\(s\) for 1 premise\(s\)/,
+    )
+    await expect(demo.previewPremises(holding.client, FIRST_PASS)).rejects.toThrow(/not a version 2 verdict/)
+  })
+
+  it('prints a reading in the unit of its kind', () => {
+    expect(demo.premiseValue(1, 895_400_000_000_000_000n)).toBe('89.5400 percent')
+    expect(demo.premiseValue(2, 4_000_000n)).toBe('4.000000 USDC')
+    expect(demo.premiseValue(2, maxUint256)).toBe('no upper bound')
+    expect(demo.premiseValue(3, 123n)).toBe('123')
+    expect(demo.premiseName(1)).toBe('utilization')
+    expect(demo.premiseName(9)).toBe('kind 9')
+  })
+
+  it('simulates with the v2 arguments and names PremiseRefuted, so a moved market is not mistaken for a bad signature', async () => {
+    const { pass } = await takes
+    const premise = demo.premiseArgs(pass.signed.premises!)[0]!
+    const revert = encodeErrorResult({
+      abi: demo.gateAbiV2,
+      errorName: 'PremiseRefuted',
+      args: [premise.subject, premise.kind, 0n, premise.lo, premise.hi],
+    })
+    const calls: { from: string; to: string; data: Hex }[] = []
+    const client = createPublicClient({
+      chain: monad,
+      transport: custom({
+        async request({ method, params }) {
+          if (method !== 'eth_call') throw new Error(`unexpected ${method}`)
+          calls.push((params as [{ from: string; to: string; data: Hex }])[0])
+          throw Object.assign(new Error('execution reverted'), { code: 3, data: revert })
+        },
+      }, { retryCount: 0 }),
+    })
+    const result = await demo.simulateExecute(client, pass, '0x', VECTOR_GATE, '2')
+    expect(result).toMatchObject({ reverted: true, errorName: 'PremiseRefuted' })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.from.toLowerCase()).toBe(AGENT.toLowerCase())
+    expect(calls[0]!.to.toLowerCase()).toBe(VECTOR_GATE.toLowerCase())
+    expect(calls[0]!.data.slice(0, 10)).toBe(toFunctionSelector(EXECUTE_V2))
+  })
+
+  it('signs the owner override under the version it is told, and the two versions do not cross', async () => {
+    const { wait } = await takes
+    const intentHash = wait.signed.intentHash
+    const recover = (version: '1' | '2', signature: Hex) =>
+      V.recoverTypedDataAddress({
+        domain: demo.gateDomainFor(version, 143, VECTOR_GATE),
+        types: engineSign.overrideTypes,
+        primaryType: 'Override',
+        message: { intentHash },
+        signature,
+      })
+    const v2 = await demo.signOverride(vectorOwner, intentHash, VECTOR_GATE, '2')
+    expect(await recover('2', v2)).toBe(vectorOwner.address)
+    expect(await recover('1', v2)).not.toBe(vectorOwner.address)
+    const v1 = await demo.signOverride(vectorOwner, intentHash, VECTOR_GATE)
+    expect(await recover('1', v1)).toBe(vectorOwner.address)
+    expect(v1).not.toBe(v2)
   })
 })

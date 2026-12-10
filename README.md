@@ -160,6 +160,13 @@ instead, and `docs/MONAD.md` section 13 says exactly which kinds are which.
 Re-read the observed values at the receipt's pinned block through https://rpc-mainnet.monadinfra.com,
 because the public node forgets state after about 5.6 days (measured 2026-09-30 UTC).
 
+`node scripts/verify-receipt.ts <intentHash> --rpc https://rpc-mainnet.monadinfra.com` runs steps 1
+to 3 in one command, recomputes the intent hash, and reads every claim again at the pinned block to
+re-run the engine. For a REASON-R1 receipt it also re-derives the tally and the premises from the
+claims. It reads only: no key, no payment, no write. Each step prints OK, FAIL or SKIP, and the exit
+code is 0 unless a step fails. It does not read the `PremiseHeld` events; that part of step 4 is by
+hand.
+
 ## Pre-registered, before any code
 
 The hypothesis, the kill thresholds and the gate dates were written down before any product code.

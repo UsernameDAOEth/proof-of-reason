@@ -8,6 +8,8 @@ import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import {IKuruMarginAccount, KuruGate} from "../src/KuruGate.sol";
+import {VerdictRule} from "../src/VerdictRule.sol";
+import {MockKeyedValidator, MockQuorumValidator} from "./mocks/MockValidators.sol";
 
 /// @dev Kuru OrderBook and Router entry points. Signatures from the official SDK ABIs
 /// (kuru-labs/kuru-sdk 0.0.95); see docs/MONAD.md section 11.
@@ -54,9 +56,22 @@ contract MockVenue {
     IERC20 public quote;
     uint256 public pullAmount;
     bool public shouldRevert;
+    /// The book the gate reads back: 0.025188 and 0.025199 USDC per MON, as on Kuru MON-USDC at
+    /// block 106617487 (docs/MONAD.md section 11), quote per base scaled by 1e18.
+    uint256 public bestBid = 25188000000000000;
+    uint256 public bestAsk = 25199000000000000;
 
     constructor(IERC20 quote_) {
         quote = quote_;
+    }
+
+    function setBook(uint256 bid, uint256 ask) external {
+        bestBid = bid;
+        bestAsk = ask;
+    }
+
+    function bestBidAsk() external view returns (uint256, uint256) {
+        return (bestBid, bestAsk);
     }
 
     function setPull(uint256 amount) external {
@@ -138,8 +153,13 @@ contract KuruGateTest is Test {
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 internal constant INTENT_TYPEHASH =
         keccak256("Intent(address vault,bytes32 dataHash,bytes32 claimsHash,uint256 nonce,uint64 notAfterBlock)");
-    bytes32 internal constant VERDICT_TYPEHASH =
-        keccak256("Verdict(bytes32 intentHash,uint8 outcome,uint64 checkedAtBlock,bytes32 receiptHash)");
+    bytes32 internal constant TALLY_TYPEHASH = keccak256(
+        "Tally(uint8 falseCount,uint8 unverifiableCount,uint8 missingCount,uint8 mismatchCount,uint8 violationCount)"
+    );
+    bytes32 internal constant VERDICT_TYPEHASH = keccak256(
+        "Verdict(bytes32 intentHash,uint8 outcome,uint64 checkedAtBlock,bytes32 receiptHash,Tally tally,bytes32 premisesHash)"
+        "Tally(uint8 falseCount,uint8 unverifiableCount,uint8 missingCount,uint8 mismatchCount,uint8 violationCount)"
+    );
     bytes32 internal constant OVERRIDE_TYPEHASH = keccak256("Override(bytes32 intentHash)");
     uint256 internal constant SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
@@ -156,6 +176,8 @@ contract KuruGateTest is Test {
         uint8 outcome;
         uint64 checkedAtBlock;
         bytes32 receiptHash;
+        VerdictRule.Tally tally;
+        VerdictRule.Premise[] premises;
     }
 
     KuruGate internal gate;
@@ -217,13 +239,43 @@ contract KuruGateTest is Test {
             notAfterBlock: uint64(block.number + 10),
             outcome: outcome,
             checkedAtBlock: uint64(block.number - 1),
-            receiptHash: keccak256("receipt")
+            receiptHash: keccak256("receipt"),
+            tally: _tallyFor(outcome),
+            premises: new VerdictRule.Premise[](0)
         });
+    }
+
+    function _tallyFor(uint8 outcome) internal pure returns (VerdictRule.Tally memory t) {
+        if (outcome == WAIT) t.unverifiableCount = 1;
+        if (outcome == FAIL) t.falseCount = 1;
+    }
+
+    function _venueSubject() internal view returns (bytes32) {
+        return bytes32(uint256(uint160(address(venue))));
+    }
+
+    /// The MON-USDC book at 0.5 percent relative tolerance around the mock's default prices.
+    function _bookPremises() internal view returns (VerdictRule.Premise[] memory p) {
+        p = new VerdictRule.Premise[](2);
+        p[0] = VerdictRule.Premise({subject: _venueSubject(), kind: 3, lo: 25062060000000000, hi: 25313940000000000});
+        p[1] = VerdictRule.Premise({subject: _venueSubject(), kind: 4, lo: 25073005000000000, hi: 25324995000000000});
+    }
+
+    function _verdictOf(Call memory c) internal pure returns (VerdictRule.Verdict memory) {
+        return VerdictRule.Verdict({
+            outcome: c.outcome, checkedAtBlock: c.checkedAtBlock, receiptHash: c.receiptHash, tally: c.tally
+        });
+    }
+
+    function _tallyHash(VerdictRule.Tally memory t) internal pure returns (bytes32) {
+        return keccak256(
+            abi.encode(TALLY_TYPEHASH, t.falseCount, t.unverifiableCount, t.missingCount, t.mismatchCount, t.violationCount)
+        );
     }
 
     function _domainSeparator(uint256 chainId, address verifyingContract) internal pure returns (bytes32) {
         return keccak256(
-            abi.encode(DOMAIN_TYPEHASH, keccak256("Proof of Reason"), keccak256("1"), chainId, verifyingContract)
+            abi.encode(DOMAIN_TYPEHASH, keccak256("Proof of Reason"), keccak256("2"), chainId, verifyingContract)
         );
     }
 
@@ -245,7 +297,13 @@ contract KuruGateTest is Test {
     function _verdictDigestFor(Call memory c, uint256 chainId, address gateAddr) internal view returns (bytes32) {
         bytes32 structHash = keccak256(
             abi.encode(
-                VERDICT_TYPEHASH, _intentHashFor(c, chainId, gateAddr), c.outcome, c.checkedAtBlock, c.receiptHash
+                VERDICT_TYPEHASH,
+                _intentHashFor(c, chainId, gateAddr),
+                c.outcome,
+                c.checkedAtBlock,
+                c.receiptHash,
+                _tallyHash(c.tally),
+                keccak256(abi.encode(c.premises))
             )
         );
         return _typed(_domainSeparator(chainId, gateAddr), structHash);
@@ -277,15 +335,7 @@ contract KuruGateTest is Test {
     function _exec(KuruGate target, Call memory c, bytes memory validatorSig, bytes memory ownerSig) internal {
         vm.prank(agent);
         target.execute(
-            c.data,
-            c.claimsHash,
-            c.nonce,
-            c.notAfterBlock,
-            c.outcome,
-            c.checkedAtBlock,
-            c.receiptHash,
-            validatorSig,
-            ownerSig
+            c.data, c.claimsHash, c.nonce, c.notAfterBlock, _verdictOf(c), c.premises, validatorSig, ownerSig
         );
     }
 
@@ -560,9 +610,7 @@ contract KuruGateTest is Test {
         for (uint256 i; i < callers.length; ++i) {
             vm.prank(callers[i]);
             vm.expectRevert(abi.encodeWithSelector(KuruGate.NotAgent.selector, callers[i]));
-            gate.execute(
-                c.data, c.claimsHash, c.nonce, c.notAfterBlock, c.outcome, c.checkedAtBlock, c.receiptHash, sig, ""
-            );
+            gate.execute(c.data, c.claimsHash, c.nonce, c.notAfterBlock, _verdictOf(c), c.premises, sig, "");
         }
     }
 
@@ -747,5 +795,160 @@ contract KuruGateTest is Test {
         vm.expectRevert(KuruGate.MarginAccountNotSet.selector);
         noMargin.withdrawMargin(address(usdc), 10e6);
         vm.stopPrank();
+    }
+
+    // ---------------------------------------------------------------- REASON-R1: tally and premises
+
+    function test_tally_signedOutcomeMustMatchDerived() public {
+        Call memory c = _call(PASS);
+        c.tally.mismatchCount = 1;
+        bytes memory sig = _signVerdict(c);
+        vm.expectRevert(abi.encodeWithSelector(VerdictRule.OutcomeInconsistent.selector, PASS, FAIL));
+        _exec(c, sig, "");
+        assertEq(venue.calls(), 0);
+    }
+
+    function test_premises_bookHeld_executesAndEmits() public {
+        Call memory c = _call(PASS);
+        c.premises = _bookPremises();
+        bytes32 intentHash = _intentHash(c);
+        bytes memory sig = _signVerdict(c);
+        vm.expectEmit(true, true, false, true, address(gate));
+        emit KuruGate.PremiseHeld(intentHash, _venueSubject(), 3, 25188000000000000);
+        vm.expectEmit(true, true, false, true, address(gate));
+        emit KuruGate.PremiseHeld(intentHash, _venueSubject(), 4, 25199000000000000);
+        _exec(c, sig, "");
+        assertEq(venue.calls(), 1);
+    }
+
+    function test_premises_bookMoved_reverts() public {
+        Call memory c = _call(PASS);
+        c.premises = _bookPremises();
+        bytes memory sig = _signVerdict(c);
+        // The ask gapped 2 percent higher between the check and the execution.
+        venue.setBook(25188000000000000, 25702980000000000);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                VerdictRule.PremiseRefuted.selector,
+                _venueSubject(),
+                uint8(4),
+                uint256(25702980000000000),
+                uint256(25073005000000000),
+                uint256(25324995000000000)
+            )
+        );
+        _exec(c, sig, "");
+        assertFalse(gate.usedNonce(c.nonce));
+        assertEq(venue.calls(), 0);
+    }
+
+    function test_premises_subjectMustBeTheVenue() public {
+        Call memory c = _call(PASS);
+        c.premises = new VerdictRule.Premise[](1);
+        bytes32 other = bytes32(uint256(uint160(address(untouched))));
+        c.premises[0] = VerdictRule.Premise({subject: other, kind: 3, lo: 0, hi: type(uint256).max});
+        bytes memory sig = _signVerdict(c);
+        vm.expectRevert(abi.encodeWithSelector(VerdictRule.PremiseSubjectUnsupported.selector, other));
+        _exec(c, sig, "");
+    }
+
+    function test_premises_morphoKindsUnsupportedHere() public {
+        Call memory c = _call(PASS);
+        c.premises = new VerdictRule.Premise[](1);
+        c.premises[0] = VerdictRule.Premise({subject: _venueSubject(), kind: 1, lo: 0, hi: type(uint256).max});
+        bytes memory sig = _signVerdict(c);
+        vm.expectRevert(abi.encodeWithSelector(VerdictRule.PremiseKindUnsupported.selector, uint8(1)));
+        _exec(c, sig, "");
+    }
+
+    function test_previewPremises_readsTheBook() public {
+        (bool heldAll, uint256[] memory observed) = gate.previewPremises(_bookPremises());
+        assertTrue(heldAll);
+        assertEq(observed[0], 25188000000000000);
+        assertEq(observed[1], 25199000000000000);
+        venue.setBook(1, 1);
+        (heldAll, observed) = gate.previewPremises(_bookPremises());
+        assertFalse(heldAll);
+        assertEq(observed[0], 1);
+    }
+
+    // ---------------------------------------------------------------- contract validator (ERC-1271)
+
+    function test_contractValidator_signedByItsKey_executes() public {
+        uint256 innerKey = 0x5AFE;
+        MockKeyedValidator keyed = new MockKeyedValidator(vm.addr(innerKey));
+        vm.prank(owner);
+        gate.setValidator(address(keyed));
+
+        Call memory c = _call(PASS);
+        // The key that was the validator until the owner replaced it no longer counts.
+        bytes memory stale = _signVerdict(c);
+        vm.expectRevert(abi.encodeWithSelector(KuruGate.InvalidValidatorSignature.selector, address(0)));
+        _exec(c, stale, "");
+
+        vm.expectEmit(true, false, false, true, address(gate));
+        emit KuruGate.Executed(_intentHash(c), PASS, c.receiptHash, false);
+        _exec(c, _signVerdictFor(innerKey, c, block.chainid, address(gate)), "");
+        assertEq(venue.calls(), 1);
+    }
+
+    function test_validatorWithCode_isNeverCheckedWithEcdsa() public {
+        Call memory c = _call(PASS);
+        bytes memory sig = _signVerdict(c);
+
+        // The validator's address gains code that does not answer ERC-1271, as an EOA that delegates
+        // its code would. The key the address was derived from no longer counts.
+        vm.etch(validator, hex"00");
+        vm.expectRevert(abi.encodeWithSelector(KuruGate.InvalidValidatorSignature.selector, address(0)));
+        _exec(c, sig, "");
+        assertEq(venue.calls(), 0);
+
+        vm.etch(validator, "");
+        _exec(c, sig, "");
+        assertEq(venue.calls(), 1);
+    }
+
+    function test_contractValidator_quorumOfTransactions_needsNoSignature() public {
+        address[] memory members = new address[](3);
+        members[0] = makeAddr("validator one");
+        members[1] = makeAddr("validator two");
+        members[2] = makeAddr("validator three");
+        MockQuorumValidator quorum = new MockQuorumValidator(members, 2);
+        vm.prank(owner);
+        gate.setValidator(address(quorum));
+
+        Call memory c = _call(PASS);
+        c.premises = _bookPremises();
+        bytes32 digest = _verdictDigestFor(c, block.chainid, address(gate));
+        bytes memory refused = abi.encodeWithSelector(KuruGate.InvalidValidatorSignature.selector, address(0));
+
+        vm.prank(members[0]);
+        quorum.approve(digest);
+        vm.expectRevert(refused);
+        _exec(c, "", "");
+        assertEq(venue.calls(), 0);
+
+        // Two of three have approved in transactions of their own: the gate forwards, with no
+        // signature anywhere, after reading the book itself.
+        vm.prank(members[1]);
+        quorum.approve(digest);
+        vm.expectEmit(true, false, false, true, address(gate));
+        emit KuruGate.Executed(_intentHash(c), PASS, c.receiptHash, false);
+        _exec(c, "", "");
+        assertEq(venue.calls(), 1);
+
+        // The chain keeps the last word: a second verdict with a full quorum is refused once the book moves.
+        Call memory d = _call(PASS);
+        d.nonce = 8;
+        d.premises = _bookPremises();
+        bytes32 nextDigest = _verdictDigestFor(d, block.chainid, address(gate));
+        vm.prank(members[0]);
+        quorum.approve(nextDigest);
+        vm.prank(members[2]);
+        quorum.approve(nextDigest);
+        venue.setBook(1, 1);
+        vm.expectPartialRevert(VerdictRule.PremiseRefuted.selector);
+        _exec(d, "", "");
+        assertEq(venue.calls(), 1);
     }
 }

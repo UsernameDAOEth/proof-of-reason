@@ -209,6 +209,92 @@ GAS=$(cast estimate $GATE "setMaxAgeBlocks(uint64)" <blocks> --from $DEPLOYER --
 cast send $GATE "setMaxAgeBlocks(uint64)" <blocks> --gas-limit $((GAS * 12 / 10)) --private-key "$PRIVATE_KEY" --rpc-url monad
 ```
 
+## 5b. Gate v2 (ruleset REASON-R1) over the existing vault
+
+Added 2026-09-27. The v1 gate at 0x8fF582f268aB8E2148B548Aa061c5273bC383120 stays deployed and its
+first receipt stays verifiable; its source is the tree at tag `gate-v1`. Gate v2 changes what the
+validator signs (domain version 2: a tally next to the outcome, and the hash of the premises the gate
+re-asserts on chain), so a v1 signature is refused by v2 and a v2 signature by v1. The worker, the
+demo script, the Envio indexer and the site all move to the new address in one pass, below.
+
+Order, noted 2026-12-03. From the commit that merges gate v2, `worker/` signs under domain version
+2, which the v1 gate refuses. Do not run `wrangler deploy` in `worker/` until the v2 gate below is
+deployed and `GATE_ADDRESS` names it. Until then the live API keeps serving v1 verdicts from the
+deployment it already has. `site/` is a separate worker and is not affected.
+
+Tag v1 first, at your terminal, on the commit before the v2 changes:
+
+```sh
+cd ~/proof-of-reason
+git tag -a gate-v1 43f6c28 -m "ReasonGate v1, domain version 1, ruleset REASON-R0, at 0x8fF582f268aB8E2148B548Aa061c5273bC383120"
+```
+
+Measure the v2 deploy gas before broadcasting. DeployBase.GAS_DEPLOY_GATE is an estimate (2,700,000)
+until this run replaces it:
+
+```sh
+cd ~/proof-of-reason/contracts
+set -a; . ./.env.deploy; set +a
+export PREVIOUS_GATE=0x8fF582f268aB8E2148B548Aa061c5273bC383120
+forge script script/DeployGate.s.sol --rpc-url monad --skip-simulation -vvvv 2>&1 | grep -iE "gas|GATE|allocator|WARNING"
+```
+
+Expected logs: `GATE 0x<new gate>` (a different address from v1, from salt "Proof of Reason gate v2"),
+GATE_OWNER, VALIDATOR, AGENT, no `WARNING`. Take the CREATE2 execution gas from the trace, add the
+calldata intrinsic and about 20 percent, and set `GAS_DEPLOY_GATE` in script/DeployBase.s.sol to that
+figure with the measured numbers in the comment, as the v1 line does. Then broadcast:
+
+```sh
+forge script script/DeployGate.s.sol --rpc-url monad --broadcast --skip-simulation --slow
+```
+
+Expected: three `[Success]` transactions in order: the CREATE2 deploy, `setIsAllocator(<new gate>,
+true)` (the deployer owns the demo vault, so the script grants the role itself), and, because
+PREVIOUS_GATE is set, `setIsAllocator(<v1 gate>, false)`, then `PREVIOUS_GATE allocator role revoked`.
+From that block the v1 gate can no longer move the vault, and only the v2 gate can.
+
+Verify:
+
+```sh
+export GATE=0x<new gate>
+cast call $GATE "morpho()(address)" --rpc-url monad
+cast call $GATE "VERDICT_TYPEHASH()(bytes32)" --rpc-url monad
+cast call $VAULT "isAllocator(address)(bool)" $GATE --rpc-url monad
+cast call $VAULT "isAllocator(address)(bool)" $PREVIOUS_GATE --rpc-url monad
+cast call $GATE "previewPremises((bytes32,uint8,uint256,uint256)[])(bool,uint256[])" "[(0x9e8441e7af65860feac831ebc117473e3033321abf528ebc8fbde1eeaaa3a626,1,0,1000000000000000000)]" --rpc-url monad
+```
+
+Expected: 0xD5D960E8C380B724a48AC59E2DfF1b2CB4a1eAee, the keccak of the v2 Verdict type string
+(contracts/test/VerdictRule.t.sol, test_typehashesAreTheEip712Strings), `true`, `false`, and
+`true` with market A's live utilization in WAD as the one observed value.
+
+Move everything that names the gate, in one commit:
+- `worker/wrangler.toml`: `GATE_ADDRESS` = $GATE, then `pnpm exec wrangler deploy` from `worker/`
+  (secrets are unchanged: same validator key, same RPC).
+- `scripts/demo-check.ts`: `GATE`. Nothing else: `execute` reads the gate's version from the gate
+  (`eip712Domain()`) and speaks v2 to a gate that reports version 2. It refuses, before sending, a
+  verdict signed under another version than the gate reports, so a worker and a gate that are out
+  of step cost one check and no gas.
+- `scripts/facts.json`: the Gate row, then `node scripts/gen-readme.ts` regenerates README.md, and
+  `site/public/index.html` must show the same address (scripts/test/readme.test.ts holds them
+  together). Keep the first receipt's row: it names the v1 gate and stays true.
+- `envio/config.yaml`: add the v2 address as the ReasonGate entry with `start_block` at the deploy
+  block; keep indexing the v1 address as a second `ReasonGate` entry (same ABI events) so the first
+  execution stays counted.
+- `docs/MONAD.md` section 13: fill in the address, the deploy tx, the measured gas.
+
+Then run the demo end to end and publish the first REASON-R1 receipt (its `premises` list and the
+`PremiseHeld` events in the execution transaction are the new evidence):
+
+```sh
+cd ~/proof-of-reason
+node scripts/demo-check.ts check --dry-run
+node scripts/demo-check.ts check && node scripts/demo-check.ts execute
+```
+
+`execute` now calls `previewPremises` first and refuses, before sending, if the chain already refutes
+a premise. On Monad that matters: a reverted `execute` still pays its whole gas limit.
+
 ## 6. Deploy the validation registry and register the demo agent
 
 The worker records every verdict, PASS, WAIT and FAIL alike, on an interim ERC-8004 Validation

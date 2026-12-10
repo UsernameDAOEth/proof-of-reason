@@ -1,6 +1,6 @@
 # Proof of Reason claim schema
 
-Generated from engine/src/claims.ts by `pnpm gen:claims`. Do not edit by hand. Ruleset REASON-R0, engine 0.2.0.
+Generated from engine/src/claims.ts by `pnpm gen:claims`. Do not edit by hand. Ruleset REASON-R1, engine 0.3.0.
 
 ## ClaimV0
 
@@ -125,9 +125,13 @@ Set by the principal.
 14. Action check: the vault calldata is decoded and compared with the stated action, function, adapter, market ids, and amounts, in order. The calldata must also re-encode to the exact same bytes. Any mismatch or undecodable calldata is FAIL. Market id = keccak256(abi.encode(MarketParams)).
 15. Mandate check: every market the decoded calldata touches, including markets reduced to zero, must be in mandate.allowedMarkets. Any violation is FAIL.
 16. Freshness bound: ReasonGate accepts a verdict only while checkedAtBlock <= block.number and block.number - checkedAtBlock <= maxAgeBlocks. maxAgeBlocks defaults to 60 blocks (about 18 s on Monad at about 0.30 s per block) and is owner-settable with setMaxAgeBlocks. checkedAtBlock is the pinned block the observers read.
-17. Verdict (ruleset REASON-R0): any FALSE, action mismatch, or mandate violation gives FAIL. Otherwise any UNVERIFIABLE or any missing mandate.requiredKinds gives WAIT. Otherwise PASS. On-chain codes: PASS 1, WAIT 2, FAIL 3.
-18. Premise check disabled: a mandate with zero requiredKinds lets an action PASS with no claims at all. Every receipt under such a mandate carries the notice "premise check disabled by mandate".
-19. Hashes: claimsHash = keccak256 of the UTF-8 canonical JSON of the claims array. receiptHash = keccak256 of the UTF-8 canonical JSON of the receipt. Canonical JSON sorts object keys by UTF-16 code unit, has no whitespace, writes bigints as base-10 strings, and rejects undefined and non-finite numbers.
+17. Verdict (ruleset REASON-R1): any FALSE, action mismatch, or mandate violation gives FAIL. Otherwise any UNVERIFIABLE or any missing mandate.requiredKinds gives WAIT. Otherwise PASS. On-chain codes: PASS 1, WAIT 2, FAIL 3.
+18. Tally: the validator signs, next to the outcome, the five counts the outcome is derived from (FALSE claims, UNVERIFIABLE claims, missing required kinds, action mismatches, mandate violations), each clamped at 255. The gate recomputes the outcome from the tally with the rule above (VerdictRule.decide) and reverts OutcomeInconsistent when the signed outcome differs. The rule is compiled into the gate: changing it means a new gate address, never a quiet change on the validator.
+19. Premises: the validator also signs keccak256(abi.encode(premises)), where each premise is one integer bound the gate reads back from the chain in the block that forwards the call. utilization claims become kind 1 (totalBorrowAssets * 1e18 / totalSupplyAssets, bounds valuePct plus or minus tolerancePp plus slack, in WAD); liquidity claims become kind 2 (totalSupplyAssets - totalBorrowAssets, floored at 0, lower bound minWithdrawable, no upper bound); kuru_book claims become kind 3 and kind 4 (the venue bestBidAsk(), bounds claimed times one plus or minus (tolerancePp plus slack) / 100, scaled by 1e18). Percentages convert to WAD as the exact decimal of their 12-place fixed rendering, prices as the exact decimal of 18 places.
+20. Re-assertion: a premise outside its bounds at execution reverts PremiseRefuted with the observed value, a kind the gate cannot read reverts PremiseKindUnsupported, and a subject the gate does not serve reverts PremiseSubjectUnsupported. A held premise emits PremiseHeld(intentHash, subject, kind, observed). Re-assertion is one more condition on execution and never one less: it can refuse a call the validator passed, and it can never pass a call the validator refused. previewPremises(premises) is a free view that returns the same readings without a transaction.
+21. Not re-asserted: rate claims (the IRM read and exp() stay off chain), identity claims (a market id is the hash of its parameters, so identity cannot change), vault_rate, balance, decision, and position. Those remain validator observations at checkedAtBlock, re-checkable by anyone through an RPC that still holds state at that block, and the receipt lists which claims became premises.
+22. Premise check disabled: a mandate with zero requiredKinds lets an action PASS with no claims at all. Every receipt under such a mandate carries the notice "premise check disabled by mandate".
+23. Hashes: claimsHash = keccak256 of the UTF-8 canonical JSON of the claims array. receiptHash = keccak256 of the UTF-8 canonical JSON of the receipt. Canonical JSON sorts object keys by UTF-16 code unit, has no whitespace, writes bigints as base-10 strings, and rejects undefined and non-finite numbers.
 
 ## Audit-only claim kinds (shadow runner)
 

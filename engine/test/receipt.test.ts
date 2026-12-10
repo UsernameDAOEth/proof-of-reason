@@ -14,6 +14,7 @@ import {
 } from '../src/receipt.ts'
 import type { ReceiptInput } from '../src/receipt.ts'
 import { gateDomain, hashIntent } from '../src/sign.ts'
+import { premisesHash, premisesOf } from '../src/premises.ts'
 import { ADAPTER, FIXTURE_ID, FIXTURE_PARAMS, PINNED_BLOCK } from './fixtures.ts'
 
 /** Rebuild every plain object with its keys in reverse insertion order. */
@@ -166,8 +167,9 @@ describe('receipt hash', () => {
   it('carries intent fields, ruleset, engine version, and model id', () => {
     const receipt = buildReceipt(input())
     expect(receipt.ruleset).toBe(RULESET)
-    expect(RULESET).toBe('REASON-R0')
+    expect(RULESET).toBe('REASON-R1')
     expect(receipt.engineVersion).toBe(ENGINE_VERSION)
+    expect(ENGINE_VERSION).toBe('0.3.0')
     expect(receipt.modelId).toBeNull()
     expect(receipt.intent.dataHash).toBe(keccak256(data))
     expect(receipt.intent.claimsHash).toBe(claimsHash(claims))
@@ -182,5 +184,36 @@ describe('receipt hash', () => {
     )
     expect(receipt.verdict).toMatchObject({ outcome: 'PASS', outcomeCode: 1, checkedAtBlock: PINNED_BLOCK })
     expect(receipt.observations[0]).toMatchObject({ block: PINNED_BLOCK })
+  })
+
+  it('carries the REASON-R1 tally and premises, sealed, and premisesHash is over those premises', () => {
+    const receipt = buildReceipt(input())
+    expect(receipt.verdict.tally).toEqual({
+      falseCount: 0,
+      unverifiableCount: 0,
+      missingCount: 0,
+      mismatchCount: 0,
+      violationCount: 0,
+    })
+    // The rate claim has no premise; the liquidity floor does.
+    expect(receipt.premises).toEqual(premisesOf(claims))
+    expect(receipt.premises).toEqual([
+      { subject: FIXTURE_ID, kind: 2, lo: 1_000_000_000n, hi: (1n << 256n) - 1n },
+    ])
+    expect(receipt.verdict.premisesHash).toBe(premisesHash(receipt.premises))
+
+    // Both are inside receiptHash: a receipt with the same fields but no premises hashes differently.
+    const stripped = { ...receipt, premises: [], verdict: { ...receipt.verdict, premisesHash: premisesHash([]) } }
+    expect(receiptHash(stripped)).not.toBe(receiptHash(receipt))
+    const counted = { ...receipt, verdict: { ...receipt.verdict, tally: { ...receipt.verdict.tally, missingCount: 1 } } }
+    expect(receiptHash(counted)).not.toBe(receiptHash(receipt))
+
+    // A WAIT verdict's tally counts the missing kind, and the outcome the rule derives is WAIT.
+    const wait = buildReceipt({
+      ...input(),
+      verdict: { outcome: 'WAIT', failing: [], missingKinds: ['rate'] },
+    })
+    expect(wait.verdict.tally.missingCount).toBe(1)
+    expect(canonicalJson(wait)).toContain('"tally":{"falseCount":0,"mismatchCount":0,"missingCount":1')
   })
 })

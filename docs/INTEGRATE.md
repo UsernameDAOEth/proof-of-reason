@@ -228,11 +228,17 @@ event then records `ownerOverride = true`, so an override is never silent.
 
 ## 6. Verify any receipt, with your own RPC
 
-The README's "How to verify a receipt without trusting us" is the procedure: fetch the receipt,
-recompute the sealed hash and the intent hash, read every claim again at `checkedAtBlock` through an
-RPC you choose, re-run the engine, read the validation registry entry, and look for the gate's
-`Executed` event. Nothing in it trusts the API to be honest, or up: with a receipt file in hand it
-still checks the chain.
+```sh
+node scripts/verify-receipt.ts 0x45ab90694af77667d82c0b3047611c4ac707b3e3f94cda5cd67aad63735298e3 --rpc https://rpc-mainnet.monadinfra.com
+```
+
+It fetches the receipt, recomputes the sealed hash and the intent hash, reads every claim again at
+`checkedAtBlock` through the RPC you name, re-runs the engine, reads the validation registry entry,
+and looks for the gate's `Executed` event. Each step prints OK, FAIL or SKIP, and the exit code is 0
+unless a step fails. `--sig` recovers the signer of the verdict you were handed. Nothing in it trusts
+the API to be honest, or up: give it a receipt file and it still checks the chain. Name an RPC that
+still holds state at the pinned block; the default, `rpc.monad.xyz`, may not for an older receipt.
+The README's "How to verify a receipt without trusting us" is the same procedure by hand.
 
 ## 7. Running it for your own vault
 
