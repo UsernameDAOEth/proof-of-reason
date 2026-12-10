@@ -275,7 +275,7 @@ VALIDATOR_KEY through MONAD_RPC_URL:
 | Field | Value |
 | --- | --- |
 | agentId | from the mandate the verdict cites, decimal; "0" is the placeholder and nothing is sent |
-| requestHash | the EIP-712 intent hash |
+| requestHash | bound-v1: `keccak256(abi.encode(tag, registry, intentHash, agentId, validator))` (engine/src/registry-key.ts); receipts from before bound-v1 used the bare EIP-712 intent hash |
 | response | 100 for PASS, 50 for WAIT, 0 for FAIL |
 | responseHash | the receipt hash, so the record points at GET /receipts/<intentHash> |
 | tag | the ruleset version, REASON-R0 |
@@ -285,6 +285,19 @@ fail-soft: the verdict is signed, returned and stored whatever the registry did,
 records either `registry.tx` or `registry.error`. The error line is short and stripped of URLs,
 because the RPC URL is a secret that carries an access token and viem puts the URL it called into its
 error messages.
+
+Why bound-v1. This registry keys a record by `requestHash` alone, and whoever files a hash first owns
+that record. The bare intent hash commits to the chain and the gate (they are in the gate's EIP-712
+domain) but not to the agent or the validator, so anyone could open a record under a verdict's intent
+hash first, with an agent id and a response of their choosing, and a reader that looked the verdict up
+by intent hash would be handed it. Under bound-v1 the key commits to the registry, the agent id and
+the validator too, and every reader in this repository refuses a record that does not name the
+validator and agent its key commits to (`checkRegistryRecord`, scripts/verify-receipt.ts, the
+indexer's ReceiptLink). Anyone can still file under a key first, which blocks the validator's own write
+for that one verdict (the receipt then carries `registry.error`), but such a record can no longer pass
+for the validator's. ReasonGate and KuruGate never read the registry, so execution is unaffected
+either way. The receipt records the key it was filed under as `registry.requestHash`, with
+`registry.key: "bound-v1"`.
 
 One consequence worth stating plainly: the response the validator posts is the receipt's own hash, so
 the transaction hash can never be inside that hash. `registry` is therefore the one key that

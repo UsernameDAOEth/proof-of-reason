@@ -11,7 +11,7 @@ type Gate {
   passes: Int!
   waits: Int!
   overrides: Int!
-  "The ERC-8004 agent id this gate's verdicts are filed under, learned from the intent hash a gate event and a registry response share."
+  "The ERC-8004 agent id this gate's verdicts are filed under, learned only from a receipt hash this gate executed and its own validator filed (ReceiptLink)."
   registryAgentId: BigInt
   firstBlock: BigInt!
   lastBlock: BigInt!
@@ -19,7 +19,7 @@ type Gate {
 
 "One intent hash: the verdict, joined from whichever of the two sources saw it."
 type Verdict {
-  "The EIP-712 intent hash."
+  "The EIP-712 intent hash. A registry response filed under a bound-v1 key has a row under that key, which supersededBy points at the intent's row once the gate executes it."
   id: ID!
   "PASS, WAIT, FAIL, or null for a registry response no ruleset of ours emits."
   outcome: String
@@ -39,6 +39,8 @@ type Verdict {
   executedBlock: BigInt
   recordedBlock: BigInt
   lastTx: String
+  "On a row keyed by a bound-v1 registry key: the intent hash whose row carries the same verdict. Count rows where this is null."
+  supersededBy: String
   firstBlock: BigInt!
   lastBlock: BigInt!
 }
@@ -86,10 +88,13 @@ type RegistryAgent {
 
 "One registry response, kept whole for audit even where the gate is authoritative for the count."
 type RegistryVerdict {
-  "The request hash, which for Proof of Reason is the intent hash."
+  "The request hash: registryRequestHash of the intent, agent id, registry and validator under bound-v1, the intent hash before it."
   id: ID!
   registryAgentId: BigInt!
+  "Whoever filed it. The registry is open: only a gate's own validator counts toward that gate."
   validator: String!
+  "The ValidationRegistry the record is filed in."
+  registry: String
   "0 to 100 as the ERC records it."
   response: Int!
   "PASS, WAIT, FAIL, or null for anything else."
@@ -106,4 +111,23 @@ type RegistryVerdict {
   firstBlock: BigInt!
   lastBlock: BigInt!
   lastTx: String!
+}
+
+"One receipt hash as one validator filed it, joined to the gate that executed it. The only way a registry response reaches a gate."
+type ReceiptLink {
+  "receiptHash:validator, lowercase."
+  id: ID!
+  receiptHash: String!
+  validator: String!
+  "The key the record is filed under."
+  requestHash: String
+  registry: String
+  registryAgentId: BigInt
+  "The intent hash the gate executed with this receipt hash."
+  intentHash: String
+  gate: String
+  "True once both sides are present and the gate's own validator filed the record."
+  bound: Boolean!
+  firstBlock: BigInt!
+  lastBlock: BigInt!
 }

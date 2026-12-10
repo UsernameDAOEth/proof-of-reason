@@ -10,6 +10,7 @@ import { observeTypedDecisionAll } from 'proof-of-reason-engine/kuru'
 import type { KuruReader } from 'proof-of-reason-engine/kuru'
 import type { Premise } from 'proof-of-reason-engine/premises'
 import { RULESET, buildReceipt, canonicalJson, receiptHash } from 'proof-of-reason-engine/receipt'
+import { REGISTRY_KEY_VERSION, registryRequestHash } from 'proof-of-reason-engine/registry-key'
 import type { Receipt, ReceiptRegistryRecord } from 'proof-of-reason-engine/receipt'
 import type { Tally } from 'proof-of-reason-engine/tally'
 import { gateDomain, signVerdict } from 'proof-of-reason-engine/sign'
@@ -86,17 +87,26 @@ async function recordVerdict(
     // no Identity Registry, so sending it would spend gas on a certain revert.
     return { ...base, error: 'the mandate carries no ERC-8004 agent id yet' }
   }
+  // bound-v1: the key commits to the registry, the intent, the agent id and this validator, so a
+  // record someone else files first under it can never pass for this one (engine/src/registry-key.ts).
+  const requestHash = registryRequestHash({
+    registry: deps.registry.address,
+    intentHash,
+    agentId: BigInt(agentId),
+    validator: deps.account.address,
+  })
+  const bound = { requestHash, key: REGISTRY_KEY_VERSION }
   try {
     const tx = await deps.registry.write({
       agentId: BigInt(agentId),
-      requestHash: intentHash,
+      requestHash,
       response,
       responseHash: hash,
       tag: RULESET,
     })
-    return { ...base, tx }
+    return { ...base, ...bound, tx }
   } catch (error) {
-    return { ...base, error: describeRegistryError(error) }
+    return { ...base, ...bound, error: describeRegistryError(error) }
   }
 }
 

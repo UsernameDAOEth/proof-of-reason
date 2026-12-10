@@ -6,7 +6,15 @@ import {
   handleValidationResponse,
   handleValidatorSet,
 } from '../src/handlers.ts'
-import type { AgentRow, GateRow, Loader, RegistryAgentRow, RegistryVerdictRow, VerdictRow } from '../src/handlers.ts'
+import type {
+  AgentRow,
+  GateRow,
+  Loader,
+  ReceiptLinkRow,
+  RegistryAgentRow,
+  RegistryVerdictRow,
+  VerdictRow,
+} from '../src/handlers.ts'
 
 /**
  * `envio codegen` writes generated/ but its ReScript build does not complete inside this pnpm
@@ -21,6 +29,7 @@ function store() {
     Verdict: new Map<string, VerdictRow>(),
     RegistryAgent: new Map<string, RegistryAgentRow>(),
     RegistryVerdict: new Map<string, RegistryVerdictRow>(),
+    ReceiptLink: new Map<string, ReceiptLinkRow>(),
   }
   const table = <T extends { id: string }>(map: Map<string, T>) => ({
     get: async (id: string) => map.get(id),
@@ -34,12 +43,16 @@ function store() {
     Verdict: table(tables.Verdict),
     RegistryAgent: table(tables.RegistryAgent),
     RegistryVerdict: table(tables.RegistryVerdict),
+    ReceiptLink: table(tables.ReceiptLink),
   } as unknown as Loader
   return { context, tables }
 }
 
 const GATE = '0x4E23Fe7D8ED36ADA7cAc3645a7801c352d3daAbc'
 const VALIDATOR = '0x0376AAc07Ad725E01357B1725B5ceC61aE10473c'
+const REGISTRY = '0x8e2b835d43bB93cE46CcA9994f41596dB162007C'
+/** Anyone else: the registry is open, so this address can file under any key. */
+const SQUATTER = '0x5Ad0000000000000000000000000000000000BAD'
 const AGENT_ID = 42n
 const hash = (n: number) => `0x${n.toString(16).padStart(64, '0')}`
 const receipt = (n: number) => `0x${(n + 0xbb).toString(16).padStart(64, '0')}`
@@ -73,10 +86,12 @@ function response(options: {
   responseHash?: string
   agentId?: bigint
   tag?: string
+  validator?: string
 }) {
   return {
+    srcAddress: REGISTRY,
     params: {
-      validator: VALIDATOR,
+      validator: options.validator ?? VALIDATOR,
       agentId: options.agentId ?? AGENT_ID,
       requestHash: options.requestHash,
       response: options.response,
@@ -90,6 +105,11 @@ function response(options: {
 }
 
 const gateId = GATE.toLowerCase()
+
+/** The gate's validator, as its ValidatorSet event names it. Every real gate emits one at deploy. */
+async function validatorSet(context: Loader, gate = GATE, validator = VALIDATOR) {
+  await handleValidatorSet({ srcAddress: gate, params: { newValidator: validator }, block: { number: ++blockCounter } }, context, 'ReasonGate')
+}
 
 describe('a gate execution', () => {
   it('records a pass on the gate, the agent and the verdict', async () => {
@@ -142,6 +162,7 @@ describe('a gate execution', () => {
 describe('a PASS is never counted twice', () => {
   it('counts the gate pass once when the registry records the same intent hash', async () => {
     const { context, tables } = store()
+    await validatorSet(context)
     await handleExecuted('ReasonGate', executed({ intentHash: hash(3), outcome: 1 }), context)
     await handleValidationResponse(response({ requestHash: hash(3), response: 100 }), context)
 
@@ -153,6 +174,7 @@ describe('a PASS is never counted twice', () => {
 
   it('counts it once in the other order too, and learns the agent id from the overlap', async () => {
     const { context, tables } = store()
+    await validatorSet(context)
     await handleValidationResponse(response({ requestHash: hash(4), response: 100 }), context)
     await handleExecuted('ReasonGate', executed({ intentHash: hash(4), outcome: 1 }), context)
 
@@ -166,6 +188,7 @@ describe('a PASS is never counted twice', () => {
 describe('the registry supplies the fails', () => {
   it('counts a fail against the agent once the gate and the agent id are linked', async () => {
     const { context, tables } = store()
+    await validatorSet(context)
     // The link: one verdict both sides recorded.
     await handleExecuted('ReasonGate', executed({ intentHash: hash(5), outcome: 1 }), context)
     await handleValidationResponse(response({ requestHash: hash(5), response: 100 }), context)
@@ -201,9 +224,10 @@ describe('the registry supplies the fails', () => {
 
   it('does not count a repeat response twice', async () => {
     const { context, tables } = store()
+    await validatorSet(context)
     await handleExecuted('ReasonGate', executed({ intentHash: hash(8), outcome: 1 }), context)
     await handleValidationResponse(response({ requestHash: hash(8), response: 100 }), context)
-    await handleValidationResponse(response({ requestHash: hash(9), response: 0 }), context)
+    await handleValidationResponse(response({ requestHash: hash(9), response: 0, responseHash: receipt(9) }), context)
     await handleValidationResponse(response({ requestHash: hash(9), response: 0, responseHash: receipt(99) }), context)
 
     expect(tables.Agent.get(gateId)).toMatchObject({ passes: 1, fails: 1, samples: 2 })
@@ -216,9 +240,10 @@ describe('the registry supplies the fails', () => {
 describe('an OTHER response is stored with no outcome and left out of the bound', () => {
   it('counts it as an other, scores nothing, and leaves the verdict outcome null', async () => {
     const { context, tables } = store()
+    await validatorSet(context)
     await handleExecuted('ReasonGate', executed({ intentHash: hash(10), outcome: 1 }), context)
     await handleValidationResponse(response({ requestHash: hash(10), response: 100 }), context)
-    await handleValidationResponse(response({ requestHash: hash(11), response: 73 }), context)
+    await handleValidationResponse(response({ requestHash: hash(11), response: 73, responseHash: receipt(11) }), context)
 
     const agent = tables.Agent.get(gateId)!
     expect(agent.others).toBe(1)
@@ -266,18 +291,19 @@ describe('the requested flag', () => {
 describe('the bound over a real history', () => {
   it('reports 0.4902 for eight passes and two fails, the tenth sample being the threshold', async () => {
     const { context, tables } = store()
+    await validatorSet(context)
     for (let i = 0; i < 8; i++) {
       const h = hash(100 + i)
-      await handleExecuted('ReasonGate', executed({ intentHash: h, outcome: 1 }), context)
-      await handleValidationResponse(response({ requestHash: h, response: 100 }), context)
+      await handleExecuted('ReasonGate', executed({ intentHash: h, outcome: 1, receiptHash: receipt(100 + i) }), context)
+      await handleValidationResponse(response({ requestHash: h, response: 100, responseHash: receipt(100 + i) }), context)
     }
     expect(tables.Agent.get(gateId)?.boundStatus).toBe('INSUFFICIENT_HISTORY')
 
-    await handleValidationResponse(response({ requestHash: hash(200), response: 0 }), context)
+    await handleValidationResponse(response({ requestHash: hash(200), response: 0, responseHash: receipt(200) }), context)
     expect(tables.Agent.get(gateId)?.samples).toBe(9)
     expect(tables.Agent.get(gateId)?.boundStatus).toBe('INSUFFICIENT_HISTORY')
 
-    await handleValidationResponse(response({ requestHash: hash(201), response: 0 }), context)
+    await handleValidationResponse(response({ requestHash: hash(201), response: 0, responseHash: receipt(201) }), context)
     const agent = tables.Agent.get(gateId)!
     expect(agent).toMatchObject({ passes: 8, fails: 2, samples: 10, boundStatus: 'OK' })
     expect(agent.wilsonLowerBound).toBeCloseTo(0.4902, 4)
@@ -292,5 +318,143 @@ describe('the bound over a real history', () => {
     expect(tables.Agent.get(gateId)?.passes).toBe(1)
     expect(tables.Agent.get(other.toLowerCase())?.passes).toBe(1)
     expect(tables.Gate.size).toBe(2)
+  })
+})
+
+describe('bound-v1: the registry key is not the intent hash', () => {
+  // registryRequestHash of the intent, agent id, registry and validator (engine/src/registry-key.ts).
+  // The indexer never needs to recompute it: it meets the gate on the receipt hash.
+  const KEY = hash(0xb0)
+  const linkOf = (n: number) => `${receipt(n)}:${VALIDATOR.toLowerCase()}`
+
+  it('joins the record to the gate through the receipt hash, and counts the pass once', async () => {
+    const { context, tables } = store()
+    await validatorSet(context)
+    // The validator files first, at check time, under the bound key; the agent executes after.
+    await handleValidationResponse(response({ requestHash: KEY, response: 100, responseHash: receipt(30) }), context)
+    await handleExecuted('ReasonGate', executed({ intentHash: hash(30), outcome: 1, receiptHash: receipt(30) }), context)
+
+    expect(tables.Gate.get(gateId)?.registryAgentId).toBe(42n)
+    expect(tables.Agent.get(gateId)).toMatchObject({ passes: 1, fails: 0, samples: 1, registryAgentId: 42n })
+    expect(tables.RegistryAgent.get('42')?.gate).toBe(gateId)
+    expect(tables.Verdict.get(hash(30))).toMatchObject({
+      source: 'both',
+      outcome: 'PASS',
+      registryAgentId: 42n,
+      tag: 'REASON-R0',
+      requested: false,
+    })
+    // The registry's own row for the same verdict points at the intent's row.
+    expect(tables.Verdict.get(KEY)?.supersededBy).toBe(hash(30))
+    expect(tables.ReceiptLink.get(linkOf(30))).toMatchObject({
+      bound: true,
+      requestHash: KEY,
+      intentHash: hash(30),
+      registry: REGISTRY.toLowerCase(),
+    })
+  })
+
+  it('joins in the other order too', async () => {
+    const { context, tables } = store()
+    await validatorSet(context)
+    await handleExecuted('ReasonGate', executed({ intentHash: hash(32), outcome: 1, receiptHash: receipt(32) }), context)
+    await handleValidationResponse(response({ requestHash: KEY, response: 100, responseHash: receipt(32) }), context)
+
+    expect(tables.Gate.get(gateId)?.registryAgentId).toBe(42n)
+    expect(tables.Agent.get(gateId)).toMatchObject({ passes: 1, samples: 1 })
+    expect(tables.Verdict.get(hash(32))?.source).toBe('both')
+    expect(tables.Verdict.get(KEY)?.supersededBy).toBe(hash(32))
+  })
+
+  it('counts a bound-v1 fail against the gate once the gate and the agent id are linked', async () => {
+    const { context, tables } = store()
+    await validatorSet(context)
+    await handleValidationResponse(response({ requestHash: KEY, response: 100, responseHash: receipt(30) }), context)
+    await handleExecuted('ReasonGate', executed({ intentHash: hash(30), outcome: 1, receiptHash: receipt(30) }), context)
+    await handleValidationResponse(response({ requestHash: hash(0xb1), response: 0, responseHash: receipt(31) }), context)
+
+    expect(tables.Agent.get(gateId)).toMatchObject({ passes: 1, fails: 1, samples: 2, lastOutcome: 'FAIL' })
+    expect(tables.Verdict.get(hash(0xb1))).toMatchObject({ outcome: 'FAIL', source: 'registry', supersededBy: undefined })
+  })
+
+  it('keeps a bound link final: a second record with the same receipt hash joins nothing', async () => {
+    const { context, tables } = store()
+    await validatorSet(context)
+    await handleValidationResponse(response({ requestHash: KEY, response: 100, responseHash: receipt(30) }), context)
+    await handleExecuted('ReasonGate', executed({ intentHash: hash(30), outcome: 1, receiptHash: receipt(30) }), context)
+    await handleValidationResponse(
+      response({ requestHash: hash(0xb2), response: 100, responseHash: receipt(30), agentId: 7n }),
+      context,
+    )
+
+    expect(tables.ReceiptLink.get(linkOf(30))).toMatchObject({ requestHash: KEY, registryAgentId: 42n })
+    expect(tables.Gate.get(gateId)?.registryAgentId).toBe(42n)
+    expect(tables.Verdict.get(hash(0xb2))?.supersededBy).toBeUndefined()
+  })
+})
+
+describe("the registry is open: only the gate's own validator counts", () => {
+  it('learns nothing from a record another address filed first under the intent hash', async () => {
+    const { context, tables } = store()
+    await validatorSet(context)
+    // Someone files under the intent hash before the validator can, with an agent id of their own.
+    await handleValidationResponse(
+      response({ requestHash: hash(40), response: 0, responseHash: receipt(40), agentId: 666n, validator: SQUATTER }),
+      context,
+    )
+    await handleExecuted('ReasonGate', executed({ intentHash: hash(40), outcome: 1, receiptHash: receipt(40) }), context)
+
+    expect(tables.Gate.get(gateId)?.registryAgentId).toBeUndefined()
+    expect(tables.Agent.get(gateId)).toMatchObject({ passes: 1, fails: 0, samples: 1, registryAgentId: undefined })
+    expect(tables.Verdict.get(hash(40))).toMatchObject({ outcome: 'PASS', source: 'gate', registryAgentId: undefined })
+    expect(tables.RegistryAgent.get('666')?.gate).toBeUndefined()
+    // The audit view still shows what was filed, and by whom: that is what it is for.
+    expect(tables.RegistryVerdict.get(hash(40))).toMatchObject({ validator: SQUATTER.toLowerCase(), registryAgentId: 666n })
+  })
+
+  it("never counts another address's fail against a linked gate", async () => {
+    const { context, tables } = store()
+    await validatorSet(context)
+    await handleExecuted('ReasonGate', executed({ intentHash: hash(41), outcome: 1, receiptHash: receipt(41) }), context)
+    await handleValidationResponse(response({ requestHash: hash(41), response: 100, responseHash: receipt(41) }), context)
+    // Filed against the linked agent id, by someone else.
+    await handleValidationResponse(
+      response({ requestHash: hash(42), response: 0, responseHash: receipt(42), validator: SQUATTER }),
+      context,
+    )
+    expect(tables.Agent.get(gateId)).toMatchObject({ passes: 1, fails: 0, samples: 1 })
+
+    // The validator's own refusal still counts.
+    await handleValidationResponse(response({ requestHash: hash(43), response: 0, responseHash: receipt(43) }), context)
+    expect(tables.Agent.get(gateId)).toMatchObject({ passes: 1, fails: 1, samples: 2 })
+  })
+
+  it("does not write onto a gate's verdict row from another validator", async () => {
+    const { context, tables } = store()
+    await validatorSet(context)
+    await handleExecuted('ReasonGate', executed({ intentHash: hash(44), outcome: 1, receiptHash: receipt(44) }), context)
+    await handleValidationResponse(
+      response({ requestHash: hash(44), response: 0, responseHash: receipt(44), agentId: 666n, validator: SQUATTER }),
+      context,
+    )
+
+    expect(tables.Verdict.get(hash(44))).toMatchObject({ outcome: 'PASS', source: 'gate', registryAgentId: undefined })
+    expect(tables.Gate.get(gateId)?.registryAgentId).toBeUndefined()
+  })
+
+  it('takes no agent id from a request, which can name any agent', async () => {
+    const { context, tables } = store()
+    await validatorSet(context)
+    await handleValidationRequest(
+      {
+        params: { validator: VALIDATOR, agentId: 666n, requestHash: hash(45), requestUri: 'https://example.com' },
+        block: { number: ++blockCounter },
+      },
+      context,
+    )
+    await handleExecuted('ReasonGate', executed({ intentHash: hash(45), outcome: 1, receiptHash: receipt(45) }), context)
+
+    expect(tables.Gate.get(gateId)?.registryAgentId).toBeUndefined()
+    expect(tables.Verdict.get(hash(45))?.registryAgentId).toBeUndefined()
   })
 })

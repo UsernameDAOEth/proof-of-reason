@@ -15,9 +15,12 @@
  * the gate. The registry's own totals are kept separately on RegistryAgent and RegistryVerdict, which
  * is the audit view and is allowed to disagree: that is the point of keeping both.
  *
- * The two meet on the EIP-712 intent hash, which the gate uses as its `intentHash` and the registry
- * as its `requestHash`. That overlap is also how the indexer learns which ERC-8004 agent id belongs
- * to which gate, with no configuration: the first verdict both sides recorded links them.
+ * The two meet on the receipt hash, which the gate emits as `receiptHash` and the validator files as
+ * `responseHash`, and only when the gate's own validator filed it (src/handlers.ts, ReceiptLink). That
+ * join is also how the indexer learns which ERC-8004 agent id belongs to which gate, with no
+ * configuration: the first verdict both sides recorded links them. Under bound-v1 the registry's
+ * `requestHash` is no longer the intent hash (engine/src/registry-key.ts), so the receipt hash is the
+ * one value both sides carry.
  */
 import { outcomeCodeOf, outcomeOf } from './outcomes.ts'
 import type { Outcome } from './outcomes.ts'
