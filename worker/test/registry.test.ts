@@ -3,6 +3,7 @@ import { recoverTypedDataAddress } from 'viem'
 import type { Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { RULESET } from 'proof-of-reason-engine/receipt'
+import { registryRequestHash } from 'proof-of-reason-engine/registry-key'
 import { verdictTypes } from 'proof-of-reason-engine/sign'
 import { createApp } from '../src/app.ts'
 import { CheckRequestV0 } from '../src/body.ts'
@@ -47,15 +48,21 @@ function incompleteClaims() {
 }
 
 describe('every verdict is recorded on chain', () => {
-  it('writes PASS as 100, against the mandate agent id, keyed by intentHash, sealed by receiptHash', async () => {
+  it('writes PASS as 100, against the mandate agent id, under the bound-v1 key, sealed by receiptHash', async () => {
     const { writes, writer } = fakeRegistry()
     const result = await runCheck(request(), mandate, checkDeps(account, undefined, { registry: writer }))
+    const requestHash = registryRequestHash({
+      registry: REGISTRY,
+      intentHash: result.signed.intentHash,
+      agentId: 42n,
+      validator: account.address,
+    })
 
     expect(result.verdict.outcome).toBe('PASS')
     expect(writes).toHaveLength(1)
     expect(writes[0]).toEqual({
       agentId: 42n,
-      requestHash: result.signed.intentHash,
+      requestHash,
       response: 100,
       responseHash: result.signed.receiptHash,
       tag: RULESET,
@@ -65,8 +72,22 @@ describe('every verdict is recorded on chain', () => {
       address: REGISTRY,
       response: 100,
       tag: RULESET,
+      requestHash,
+      key: 'bound-v1',
       tx: `0x${'ab'.repeat(32)}`,
     })
+  })
+
+  it('never files under the bare intent hash, and another validator key files under another key', async () => {
+    const first = fakeRegistry()
+    const result = await runCheck(request(), mandate, checkDeps(account, undefined, { registry: first.writer }))
+    expect(first.writes[0]?.requestHash).not.toBe(result.signed.intentHash)
+
+    const other = privateKeyToAccount(generatePrivateKey())
+    const second = fakeRegistry()
+    const again = await runCheck(request(), mandate, checkDeps(other, undefined, { registry: second.writer }))
+    expect(again.signed.intentHash).toBe(result.signed.intentHash)
+    expect(second.writes[0]?.requestHash).not.toBe(first.writes[0]?.requestHash)
   })
 
   it('writes WAIT as 50 and FAIL as 0, so a refusal is on the record too', async () => {
@@ -149,6 +170,14 @@ describe('the write is fail-soft', () => {
       address: REGISTRY,
       response: 100,
       tag: RULESET,
+      // The key is recorded even when the write failed, so a reader knows where it was meant to be.
+      requestHash: registryRequestHash({
+        registry: REGISTRY,
+        intentHash: result.signed.intentHash,
+        agentId: 42n,
+        validator: account.address,
+      }),
+      key: 'bound-v1',
       error: 'Error: replacement transaction underpriced',
     })
     expect(result.receipt.registry?.tx).toBeUndefined()

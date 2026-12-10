@@ -33,6 +33,7 @@ import { checkMandate, checkTypedDecisionMandate } from 'proof-of-reason-engine/
 import { observeAll, viemMorphoReader } from 'proof-of-reason-engine/morpho'
 import { RECEIPT_UNSEALED_KEYS, hashCanonical } from 'proof-of-reason-engine/receipt'
 import type { Receipt } from 'proof-of-reason-engine/receipt'
+import { checkRegistryRecord, registryKeyFor } from 'proof-of-reason-engine/registry-key'
 import { premisesHash, premisesOf } from 'proof-of-reason-engine/premises'
 import { LEGACY_V1, gateDomain, hashIntent, legacyGateDomain, verdictTypes } from 'proof-of-reason-engine/sign'
 import { decideFromTally, tallyOf } from 'proof-of-reason-engine/tally'
@@ -270,33 +271,44 @@ async function main(): Promise<void> {
       lines.join('\n    '),
   )
 
-  // 4. registry
+  // 4. registry: find the record under the key the receipt commits to, and refuse a record that the
+  // expected validator did not file for the expected agent (engine/src/registry-key.ts).
   const registryAddress = o.registry ?? receipt.registry?.address ?? null
+  const wantAgent = mandate.agentId ?? null
   if (registryAddress === null) {
     report('registry', null, 'the receipt names no validation registry and none was given with --registry')
+  } else if (wantAgent === null || !/^[0-9]+$/.test(wantAgent)) {
+    report('registry', false, 'the mandate names no ERC-8004 agent id, so no record can be bound to it')
   } else {
-    const v = await client.readContract({
-      address: registryAddress,
-      abi: registryAbi,
-      functionName: 'getValidation',
-      args: [receipt.intent.intentHash],
+    const located = registryKeyFor({
+      registry: registryAddress,
+      intentHash: receipt.intent.intentHash,
+      agentId: BigInt(wantAgent),
+      validator: o.validator,
+      requestHash: receipt.registry?.requestHash,
+      key: receipt.registry?.key,
     })
-    const wantAgent = mandate.agentId ?? null
-    const checks = {
-      answered: v.answered,
-      validator: same(v.validator, o.validator),
-      responseHash: same(v.responseHash, receiptHash),
-      response: v.response === RESPONSE_FOR[outcome],
-      tag: v.tag === receipt.ruleset,
-      agentId: wantAgent !== null && v.agentId.toString() === wantAgent,
+    if (located.kind === 'refused') {
+      report('registry', false, `${registryAddress}: refused, ${located.reason}`)
+    } else {
+      const v = await client.readContract({
+        address: registryAddress,
+        abi: registryAbi,
+        functionName: 'getValidation',
+        args: [located.key],
+      })
+      const check = checkRegistryRecord(
+        { validator: v.validator, agentId: v.agentId, answered: v.answered, response: v.response, responseHash: v.responseHash, tag: v.tag },
+        { validator: o.validator, agentId: BigInt(wantAgent), response: RESPONSE_FOR[outcome], responseHash: receiptHash, tag: receipt.ruleset },
+      )
+      const where = located.kind === 'legacy' ? 'legacy key (the intent hash)' : `bound-v1 key ${located.key}`
+      report(
+        'registry',
+        check.ok,
+        `${registryAddress}, ${where}: validator ${v.validator}, agent ${v.agentId}, response ${v.response}, tag ${v.tag}, responseHash ${v.responseHash}, answered ${v.responses} time(s)` +
+          (check.ok ? '' : `; failed: ${check.failed.join(', ')}`),
+      )
     }
-    const ok = Object.values(checks).every(Boolean)
-    report(
-      'registry',
-      ok,
-      `${registryAddress}: validator ${v.validator}, agent ${v.agentId}, response ${v.response}, tag ${v.tag}, responseHash ${v.responseHash}, answered ${v.responses} time(s)` +
-        (ok ? '' : `; failed: ${Object.entries(checks).filter(([, c]) => !c).map(([k]) => k).join(', ')}`),
-    )
   }
 
   // 5. gate

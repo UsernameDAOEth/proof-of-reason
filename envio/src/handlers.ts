@@ -13,6 +13,13 @@
  *   a PASS seen by both is counted once, from the gate;
  *   the registry's own totals live on RegistryAgent and RegistryVerdict, the audit view, which counts
  *   every response including the passes.
+ *
+ * The trust rule (bound-v1, engine/src/registry-key.ts): the registry is open, so anyone can file a
+ * record under any key. A registry response reaches a gate's verdicts and score only when the gate's
+ * own validator filed it. The two sides meet on the receipt hash, which the gate emits as receiptHash
+ * and the validator files as responseHash, through a link keyed by that hash and the validator. A gate
+ * learns its ERC-8004 agent id only from such a link, never from a request, which can name any agent.
+ * Records from before bound-v1 are filed under the intent hash and meet the gate the same way.
  */
 import { outcomeOf } from './outcomes.ts'
 import {
@@ -50,6 +57,8 @@ export type ValidationRequestEvent = {
 }
 
 export type ValidationResponseEvent = {
+  /** The ValidationRegistry that emitted it. */
+  srcAddress: string
   params: {
     validator: string
     agentId: bigint
@@ -74,6 +83,10 @@ export type Loader = {
   RegistryVerdict: {
     get: (id: string) => Promise<RegistryVerdictRow | undefined>
     set: (row: RegistryVerdictRow) => void
+  }
+  ReceiptLink: {
+    get: (id: string) => Promise<ReceiptLinkRow | undefined>
+    set: (row: ReceiptLinkRow) => void
   }
 }
 
@@ -122,6 +135,8 @@ export type VerdictRow = {
   executedBlock: bigint | undefined
   recordedBlock: bigint | undefined
   lastTx: string | undefined
+  /** On a row keyed by a bound-v1 registry key: the intent hash whose row now carries this verdict. */
+  supersededBy: string | undefined
   firstBlock: bigint
   lastBlock: bigint
 }
@@ -143,6 +158,8 @@ export type RegistryVerdictRow = {
   id: string
   registryAgentId: bigint
   validator: string
+  /** The ValidationRegistry the record is filed in. */
+  registry: string | undefined
   response: number
   outcome: string | undefined
   outcomeCode: number | undefined
@@ -156,7 +173,44 @@ export type RegistryVerdictRow = {
   lastTx: string
 }
 
+/** One receipt hash as one validator filed it, waiting for, or joined to, the gate that executed it. */
+export type ReceiptLinkRow = {
+  /** receiptHash:validator, lowercase. */
+  id: string
+  receiptHash: string
+  validator: string
+  /** The registry side: the key the record is filed under, where, and against which agent id. */
+  requestHash: string | undefined
+  registry: string | undefined
+  registryAgentId: bigint | undefined
+  /** The gate side: the intent hash the gate executed, and which gate. */
+  intentHash: string | undefined
+  gate: string | undefined
+  /** True once both sides are present and the gate's own validator is the one that filed it. */
+  bound: boolean
+  firstBlock: bigint
+  lastBlock: bigint
+}
+
 const lower = (value: string): string => value.toLowerCase()
+
+const linkId = (receiptHash: string, validator: string): string => `${lower(receiptHash)}:${lower(validator)}`
+
+function emptyLink(receiptHash: string, validator: string, block: bigint): ReceiptLinkRow {
+  return {
+    id: linkId(receiptHash, validator),
+    receiptHash: lower(receiptHash),
+    validator: lower(validator),
+    requestHash: undefined,
+    registry: undefined,
+    registryAgentId: undefined,
+    intentHash: undefined,
+    gate: undefined,
+    bound: false,
+    firstBlock: block,
+    lastBlock: block,
+  }
+}
 
 /** gate, registry, or both: which sources have seen this intent hash. */
 function mergeSource(existing: string | undefined, seen: 'gate' | 'registry'): string {
@@ -210,6 +264,7 @@ function emptyVerdict(id: string, block: bigint, source: 'gate' | 'registry' = '
     executedBlock: undefined,
     recordedBlock: undefined,
     lastTx: undefined,
+    supersededBy: undefined,
     firstBlock: block,
     lastBlock: block,
   }
@@ -217,6 +272,51 @@ function emptyVerdict(id: string, block: bigint, source: 'gate' | 'registry' = '
 
 function emptyRegistryAgent(id: string, block: bigint): RegistryAgentRow {
   return { id, ...EMPTY_REGISTRY_COUNTERS, gate: undefined, lastOutcome: undefined, lastBlock: block }
+}
+
+/**
+ * Joins a receipt a gate executed to the record its validator filed for it. Refused, and nothing is
+ * learned, unless both sides are present and the gate's current validator is the one that filed the
+ * record. Returns the gate id when the join holds.
+ */
+async function bind(context: Loader, link: ReceiptLinkRow, block: bigint): Promise<string | undefined> {
+  if (link.gate === undefined || link.intentHash === undefined || link.requestHash === undefined) return undefined
+  if (link.registryAgentId === undefined) return undefined
+  const gate = await context.Gate.get(link.gate)
+  if (gate === undefined || gate.validator !== link.validator) return undefined
+  const agentId = link.registryAgentId
+
+  context.ReceiptLink.set({ ...link, bound: true, lastBlock: block })
+  context.Gate.set({ ...gate, registryAgentId: agentId, lastBlock: block })
+  const agent = (await context.Agent.get(link.gate)) ?? emptyAgent(link.gate, block)
+  context.Agent.set({ ...agent, registryAgentId: agentId, lastBlock: block })
+  const registryAgent =
+    (await context.RegistryAgent.get(agentId.toString())) ?? emptyRegistryAgent(agentId.toString(), block)
+  context.RegistryAgent.set({ ...registryAgent, gate: link.gate })
+
+  // What only the registry saw, onto the intent's own verdict row.
+  const record = await context.RegistryVerdict.get(link.requestHash)
+  const verdict = await context.Verdict.get(link.intentHash)
+  if (verdict !== undefined) {
+    context.Verdict.set({
+      ...verdict,
+      source: mergeSource(verdict.source, 'registry'),
+      requested: verdict.requested === true || record?.requested === true,
+      registryAgentId: agentId,
+      tag: record?.tag ?? verdict.tag,
+      recordedBlock: verdict.recordedBlock ?? record?.firstBlock,
+      lastBlock: block,
+    })
+  }
+  // Under a bound-v1 key the registry side also has a row of its own, keyed by that key. It is the
+  // same verdict, so it points at the intent's row instead of standing as a second one.
+  if (link.requestHash !== link.intentHash) {
+    const registryRow = await context.Verdict.get(link.requestHash)
+    if (registryRow !== undefined) {
+      context.Verdict.set({ ...registryRow, supersededBy: link.intentHash, lastBlock: block })
+    }
+  }
+  return link.gate
 }
 
 /** One gate execution: the authoritative record of a pass, a wait, and an override. */
@@ -232,12 +332,6 @@ export async function handleExecuted(kind: GateKind, event: ExecutedEvent, conte
     executed,
   )
 
-  const verdictId = lower(event.params.intentHash)
-  const existingVerdict = await context.Verdict.get(verdictId)
-  const verdict = existingVerdict ?? emptyVerdict(verdictId, block)
-  // The registry may already have recorded this intent hash; that is how the agent id is learned.
-  const registryAgentId = verdict.registryAgentId ?? gate.registryAgentId
-
   context.Gate.set({
     ...gate,
     kind,
@@ -245,15 +339,22 @@ export async function handleExecuted(kind: GateKind, event: ExecutedEvent, conte
     passes: gateCounters.passes,
     waits: gateCounters.waits,
     overrides: gateCounters.overrides,
-    registryAgentId,
     lastBlock: block,
   })
 
+  const verdictId = lower(event.params.intentHash)
+  const existingVerdict = await context.Verdict.get(verdictId)
+  const verdict = existingVerdict ?? emptyVerdict(verdictId, block)
+  // A record filed under this intent hash by anyone but this gate's validator says nothing about
+  // this verdict: what it wrote onto the row is cleared, and the row is the gate's alone.
+  const record = existingVerdict === undefined ? undefined : await context.RegistryVerdict.get(verdictId)
+  const foreign = record !== undefined && record.validator !== gate.validator
   context.Verdict.set({
     ...verdict,
+    ...(foreign ? { requested: undefined, registryAgentId: undefined, tag: undefined, recordedBlock: undefined } : {}),
     // The gate is authoritative for the outcome it executed.
     ...(outcome === null ? {} : nullableOutcome(outcome)),
-    source: mergeSource(existingVerdict?.source, 'gate'),
+    source: foreign ? 'gate' : mergeSource(existingVerdict?.source, 'gate'),
     gate: gateId,
     ownerOverride: event.params.ownerOverride,
     receiptHash: lower(event.params.receiptHash),
@@ -269,15 +370,20 @@ export async function handleExecuted(kind: GateKind, event: ExecutedEvent, conte
     ...score(counters, outcome ?? undefined),
     kind,
     validator: gate.validator,
-    registryAgentId,
+    registryAgentId: gate.registryAgentId,
     lastBlock: block,
   })
 
-  if (registryAgentId !== undefined) {
-    const registryAgent =
-      (await context.RegistryAgent.get(registryAgentId.toString())) ??
-      emptyRegistryAgent(registryAgentId.toString(), block)
-    context.RegistryAgent.set({ ...registryAgent, gate: gateId })
+  // The record this gate's validator filed for this receipt, if it is already on the registry.
+  if (gate.validator !== undefined) {
+    const id = linkId(event.params.receiptHash, gate.validator)
+    const link = (await context.ReceiptLink.get(id)) ?? emptyLink(event.params.receiptHash, gate.validator, block)
+    // A link is final once bound: one receipt hash, one validator, one verdict.
+    if (!link.bound || link.intentHash === verdictId) {
+      const updated = { ...link, intentHash: verdictId, gate: gateId, lastBlock: block }
+      context.ReceiptLink.set(updated)
+      await bind(context, updated, block)
+    }
   }
 }
 
@@ -314,7 +420,8 @@ export async function handleValidationRequest(event: ValidationRequestEvent, con
     ...verdict,
     source: mergeSource(existingVerdict?.source, 'registry'),
     requested: true,
-    registryAgentId: event.params.agentId,
+    // No agent id is taken from a request: the requester can name any agent. Only the validator's
+    // own response, joined to the gate through the receipt hash, says which agent a verdict is for.
     recordedBlock: verdict.recordedBlock ?? block,
     lastBlock: block,
   })
@@ -323,17 +430,19 @@ export async function handleValidationRequest(event: ValidationRequestEvent, con
 export async function handleValidationResponse(event: ValidationResponseEvent, context: Loader): Promise<void> {
   const block = BigInt(event.block.number)
   const id = lower(event.params.requestHash)
+  const validator = lower(event.params.validator)
   const response = Number(event.params.response)
   const outcome: Outcome = outcomeOf(response)
   const agentId = event.params.agentId
 
-  // 1. The audit row: every response, whole, whatever the gate says.
+  // 1. The audit row: every response, whole, whoever filed it and whatever the gate says.
   const existing = await context.RegistryVerdict.get(id)
   const isRepeat = existing !== undefined && existing.responses > 0
   context.RegistryVerdict.set({
     id,
     registryAgentId: agentId,
-    validator: lower(event.params.validator),
+    validator,
+    registry: lower(event.srcAddress),
     response,
     ...nullableOutcome(outcome),
     responseHash: lower(event.params.responseHash),
@@ -355,24 +464,45 @@ export async function handleValidationResponse(event: ValidationResponseEvent, c
     isRepeat,
   })
 
-  // 3. The joined verdict row, and the link between an agent id and a gate.
+  // 3. The verdict row under the key the record was filed under. When a gate already owns that row
+  //    (a record from before bound-v1, filed under the intent hash), only the gate's own validator
+  //    may write onto it.
   const existingVerdict = await context.Verdict.get(id)
-  const verdict = existingVerdict ?? emptyVerdict(id, block, 'registry')
-  const gateId = verdict.gate ?? registryAgent.gate
-  context.Verdict.set({
-    ...verdict,
-    // The gate is authoritative where it spoke; the registry fills in what it never saw.
-    ...(verdict.outcome === undefined ? nullableOutcome(outcome) : {}),
-    source: mergeSource(existingVerdict?.source, 'registry'),
-    receiptHash: lower(event.params.responseHash),
-    requested: verdict.requested === true ? true : event.params.requested,
-    registryAgentId: agentId,
-    tag: event.params.tag,
-    recordedBlock: block,
-    lastTx: event.transaction.hash,
-    lastBlock: block,
-  })
+  const rowGate = existingVerdict?.gate === undefined ? undefined : await context.Gate.get(existingVerdict.gate)
+  const foreign = rowGate !== undefined && rowGate.validator !== validator
+  if (!foreign) {
+    const verdict = existingVerdict ?? emptyVerdict(id, block, 'registry')
+    context.Verdict.set({
+      ...verdict,
+      // The gate is authoritative where it spoke; the registry fills in what it never saw.
+      ...(verdict.outcome === undefined ? nullableOutcome(outcome) : {}),
+      source: mergeSource(existingVerdict?.source, 'registry'),
+      receiptHash: lower(event.params.responseHash),
+      requested: verdict.requested === true ? true : event.params.requested,
+      registryAgentId: agentId,
+      tag: event.params.tag,
+      recordedBlock: block,
+      lastTx: event.transaction.hash,
+      lastBlock: block,
+    })
+  }
 
+  // 4. The link to the gate, by receipt hash and this validator; joined now if the gate ran first.
+  const link =
+    (await context.ReceiptLink.get(linkId(event.params.responseHash, validator))) ??
+    emptyLink(event.params.responseHash, validator, block)
+  let joinedGate: string | undefined
+  if (!link.bound) {
+    const updated = { ...link, requestHash: id, registry: lower(event.srcAddress), registryAgentId: agentId, lastBlock: block }
+    context.ReceiptLink.set(updated)
+    joinedGate = await bind(context, updated, block)
+  } else if (link.requestHash === id) {
+    // A repeat response under a key that is already joined.
+    joinedGate = link.gate
+  }
+
+  // A gate is known for this agent id only through a join, this one or an earlier one.
+  const gateId = joinedGate ?? registryAgent.gate
   context.RegistryAgent.set({
     ...registryAgent,
     ...registryCounters,
@@ -381,16 +511,20 @@ export async function handleValidationResponse(event: ValidationResponseEvent, c
     lastBlock: block,
   })
 
-  // 4. The agent's score, but only the half the gate cannot report: the fails, and OTHER responses.
+  // 5. The agent's score, but only the half the gate cannot report (the fails, and OTHER responses),
+  //    and only from the gate's own validator.
   if (gateId !== undefined && !isRepeat) {
-    const agent = (await context.Agent.get(gateId)) ?? emptyAgent(gateId, block)
-    const counters = onRegistryResponse(agent, { response })
-    const changed = counters.fails !== agent.fails || counters.others !== agent.others
-    context.Agent.set({
-      ...agent,
-      ...score(counters, changed ? outcome : (agent.lastOutcome as Outcome | undefined)),
-      registryAgentId: agentId,
-      lastBlock: block,
-    })
+    const gate = await context.Gate.get(gateId)
+    if (gate !== undefined && gate.validator === validator) {
+      const agent = (await context.Agent.get(gateId)) ?? emptyAgent(gateId, block)
+      const counters = onRegistryResponse(agent, { response })
+      const changed = counters.fails !== agent.fails || counters.others !== agent.others
+      context.Agent.set({
+        ...agent,
+        ...score(counters, changed ? outcome : (agent.lastOutcome as Outcome | undefined)),
+        registryAgentId: agentId,
+        lastBlock: block,
+      })
+    }
   }
 }

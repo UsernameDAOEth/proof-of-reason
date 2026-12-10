@@ -124,7 +124,11 @@ ValidationResponse(address indexed validator, uint256 indexed agentId, bytes32 i
 `responseHash` is the hash you recomputed in step 1. `response` is 100 for PASS, 50 for WAIT and 0
 for FAIL. `tag` is the ruleset: `REASON-R0` on the first receipt, `REASON-R1` from gate v2 on.
 `validator` must be the validator address in the table above, and `agentId` the agent the receipt's
-mandate names.
+mandate names. The registry is open, so a record that names anyone else is not the validator's and
+does not count. From bound-v1 on, `requestHash` is the receipt's `registry.requestHash`, which
+`engine/src/registry-key.ts` recomputes from the intent hash, the agent id, the registry and the
+validator; the first receipt, from before bound-v1, is filed under its intent hash.
+`node scripts/verify-receipt.ts <intentHash>` runs this check for you.
 
 **3. Check the gate acted on that exact verdict.** Read the `Executed` event from the execution
 transaction:

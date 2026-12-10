@@ -100,6 +100,14 @@ export type ReceiptRegistryRecord = {
   response: 0 | 50 | 100
   /** The ruleset version, recorded as the ERC-8004 tag. */
   tag: string
+  /**
+   * The key the record is filed under: registryRequestHash of this receipt's intent hash, agent id,
+   * registry and validator (engine/src/registry-key.ts). Absent on receipts from before bound-v1,
+   * whose record is filed under the intent hash.
+   */
+  requestHash?: Hex
+  /** 'bound-v1' whenever requestHash is present. */
+  key?: 'bound-v1'
   /** The transaction that carries the response, when one was sent. */
   tx?: Hex
   /** Why no transaction carries it. One of tx or error is always present. */

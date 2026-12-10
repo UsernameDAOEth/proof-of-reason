@@ -3,7 +3,8 @@
 `envio/` indexes what the gates executed and what the validator recorded, on Monad. `envio/worker/`
 serves one page per agent from that index: server rendered, no JavaScript, one URL.
 
-Two sources, joined on the EIP-712 intent hash:
+Two sources, joined on the receipt hash (the gate's `receiptHash`, the validator's `responseHash`),
+and only where the gate's own validator filed the record:
 
 | Source | What it proves | Why it is not the whole story |
 | --- | --- | --- |
@@ -16,8 +17,13 @@ Two sources, joined on the EIP-712 intent hash:
   executed, not because the validator said so.
 - **Registry events supply the fails**, plus the `requested` flag and the receipt hash. Nothing else
   on chain can report a refusal.
-- **A PASS is never counted twice.** When both sources carry the same intent hash, the gate's count
+- **A PASS is never counted twice.** When both sources carry the same receipt hash, the gate's count
   stands and the registry's response only fills in the receipt hash and the flag.
+- **Only the gate's own validator counts.** The registry is open: anyone can file a record under any
+  key, against any agent id. A response reaches a gate's verdicts and `Agent` score only when the
+  validator that filed it is the one the gate's `ValidatorSet` names, and an agent id is never taken
+  from a `ValidationRequest`, which can name any agent. Everything filed stays on the audit view,
+  with who filed it.
 - **Registry rows are kept whole, separately**, as `RegistryVerdict` and `RegistryAgent`. That audit
   view counts every response including the passes, so it is allowed to disagree with the `Agent`
   counters. Keeping both is the point: one says what ran, the other says what was claimed.
@@ -28,9 +34,16 @@ Two sources, joined on the EIP-712 intent hash:
 
 An `Agent` row is keyed by gate address, which is the `:address` in `GET /agents/:address`. A
 registry response carries an ERC-8004 agent id, not a gate address, so the indexer learns the link
-from the intent hash that a gate event and a registry response share: the first verdict both sides
-recorded ties an agent id to a gate, with no configuration. Fails recorded before that link exists
+from a `ReceiptLink`: a receipt hash the gate executed and its own validator filed. The first such
+verdict ties an agent id to a gate, with no configuration. Fails recorded before that link exists
 stay on the audit view; they are not retro-attributed.
+
+Under bound-v1 (engine/src/registry-key.ts) the registry key is
+`keccak256(abi.encode(tag, registry, intentHash, agentId, validator))`, not the intent hash, so a
+response first lands on a `Verdict` row under that key. When the gate executes the same receipt, the
+registry's fields move onto the intent hash's row and the key's row gets `supersededBy` set: count
+`Verdict` rows where `supersededBy` is null. Records from before bound-v1 are filed under the intent
+hash and join the same way.
 
 One consequence, stated plainly: a WAIT the owner left alone never reaches a gate, so it is not in
 `Agent.waits`. `Agent` counts what executed plus what was refused; `RegistryAgent` counts what the
