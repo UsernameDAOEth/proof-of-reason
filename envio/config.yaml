@@ -5,6 +5,9 @@
 #   the ValidationRegistry  what the validator said, including the FAILs that never reach a gate
 # docs/ENVIO.md explains the counting rule and why it is split that way.
 #
+# And one count apart from verdicts: USDC transfers into the payment address, the paid checks
+# (docs/ENVIO.md, "The payments KPI"; envio/src/payments.ts).
+#
 # Data source by environment (docs/ENVIO.md, "Data source"):
 #   ENVIO_RPC_URL unset          HyperSync, the default, no RPC needed
 #   ENVIO_RPC_URL set            that RPC, as a fallback behind HyperSync
@@ -12,6 +15,12 @@
 # envio/src/datasource.ts is the same rule in code, and its tests pin this file's two placeholders.
 name: proof-of-reason
 unordered_multichain_mode: false
+# envio delivers event.transaction empty unless fields are selected here. The handlers record the
+# transaction hash (Verdict.lastTx, RegistryVerdict.lastTx, Payment.txHash and the Payment id), so
+# it is selected for every event.
+field_selection:
+  transaction_fields:
+    - hash
 contracts:
   - name: ValidationRegistry
     abi_file_path: ./abis/ValidationRegistry.json
@@ -33,12 +42,23 @@ contracts:
       - event: Executed(bytes32 indexed intentHash, uint8 outcome, bytes32 receiptHash, bool ownerOverride)
       - event: ValidatorSet(address indexed previousValidator, address indexed newValidator)
       - event: AgentSet(address indexed previousAgent, address indexed newAgent)
+  # Paid checks. The ABI is OpenZeppelin's IERC20 through forge inspect (docs/ENVIO.md); only Transfer
+  # is read. src/EventHandlers.ts registers it as a wildcard filtered on `to`, so the source returns
+  # Transfers into the payment address only, not every USDC transfer on Monad, and src/payments.ts
+  # keeps the ones this USDC contract emitted.
+  - name: USDC
+    abi_file_path: ./abis/USDC.json
+    handler: src/EventHandlers.ts
+    events:
+      - event: Transfer(address indexed from, address indexed to, uint256 value)
 networks:
   - id: 143
     # The vault deploy block, 2026-09-25 01:06 UTC (24 Sep local), from tx
     # 0x374f4c68b5655fae5a856c1c6e0108a9691359a87636534a76db0b29a3a84f0d. It is the floor for all
     # three contracts: neither the gate nor the registry had code at this block, so both were
-    # deployed after it and no event of theirs is earlier.
+    # deployed after it and no event of theirs is earlier. USDC is older, but the payment address
+    # received its first USDC at block 107991656 (the first paid check, 25 Sep), so no paid check is
+    # earlier either.
     start_block: 107757491
     rpc:
       url: ${ENVIO_RPC_URL}
@@ -53,3 +73,7 @@ networks:
         address: "0x8fF582f268aB8E2148B548Aa061c5273bC383120"
       - name: KuruGate
         address: "0x0000000000000000000000000000000000000000"
+      # Monad USDC, the asset every check is paid in (worker/src/config.ts). Quoted: unquoted 0x... is
+      # read as a YAML integer.
+      - name: USDC
+        address: "0x754704Bc059F8C67012fEd69BC8A327a5aafb603"

@@ -13,8 +13,14 @@
  *   a PASS seen by both is counted once, from the gate;
  *   the registry's own totals live on RegistryAgent and RegistryVerdict, the audit view, which counts
  *   every response including the passes.
+ *
+ * Paid checks are a separate count from verdicts, read from USDC transfers into the payment address
+ * (src/payments.ts decides what each one is): Payment keeps every check whole, Payer counts per
+ * wallet, PaymentTotals holds the KPI. Our own wallets' payments are kept and counted apart, never
+ * added to the outside count.
  */
 import { outcomeOf } from './outcomes.ts'
+import { KPI_ID, classifyTransfer, usdcFromRaw } from './payments.ts'
 import {
   EMPTY_COUNTERS,
   EMPTY_REGISTRY_COUNTERS,
@@ -63,6 +69,16 @@ export type ValidationResponseEvent = {
   transaction: { hash: string }
 }
 
+export type TransferEvent = {
+  /** The token contract that emitted the log. Checked: the registration is a wildcard. */
+  srcAddress: string
+  params: { from: string; to: string; value: bigint }
+  block: { number: number; timestamp: number }
+  logIndex: number
+  /** Present only because config.yaml selects it (field_selection: transaction_fields: hash). */
+  transaction: { hash: string }
+}
+
 export type Loader = {
   Gate: { get: (id: string) => Promise<GateRow | undefined>; set: (row: GateRow) => void }
   Agent: { get: (id: string) => Promise<AgentRow | undefined>; set: (row: AgentRow) => void }
@@ -74,6 +90,12 @@ export type Loader = {
   RegistryVerdict: {
     get: (id: string) => Promise<RegistryVerdictRow | undefined>
     set: (row: RegistryVerdictRow) => void
+  }
+  Payment: { get: (id: string) => Promise<PaymentRow | undefined>; set: (row: PaymentRow) => void }
+  Payer: { get: (id: string) => Promise<PayerRow | undefined>; set: (row: PayerRow) => void }
+  PaymentTotals: {
+    get: (id: string) => Promise<PaymentTotalsRow | undefined>
+    set: (row: PaymentTotalsRow) => void
   }
 }
 
@@ -154,6 +176,36 @@ export type RegistryVerdictRow = {
   firstBlock: bigint
   lastBlock: bigint
   lastTx: string
+}
+
+export type PaymentRow = {
+  id: string
+  payer: string
+  amountRaw: bigint
+  outside: boolean
+  blockNumber: bigint
+  blockTimestamp: bigint
+  txHash: string
+  logIndex: number
+}
+
+export type PayerRow = {
+  id: string
+  outside: boolean
+  paidChecks: number
+  firstBlock: bigint
+  lastBlock: bigint
+}
+
+export type PaymentTotalsRow = {
+  id: string
+  outsideWalletsPaying: number
+  paidChecks: number
+  revenueRaw: bigint
+  usdcRevenue: number
+  ownPaidChecks: number
+  otherTransfersIn: number
+  lastBlock: bigint
 }
 
 const lower = (value: string): string => value.toLowerCase()
@@ -393,4 +445,78 @@ export async function handleValidationResponse(event: ValidationResponseEvent, c
       lastBlock: block,
     })
   }
+}
+
+function emptyTotals(block: bigint): PaymentTotalsRow {
+  return {
+    id: KPI_ID,
+    outsideWalletsPaying: 0,
+    paidChecks: 0,
+    revenueRaw: 0n,
+    usdcRevenue: 0,
+    ownPaidChecks: 0,
+    otherTransfersIn: 0,
+    lastBlock: block,
+  }
+}
+
+/**
+ * One ERC-20 Transfer into the payment address. src/EventHandlers.ts asks the source for exactly
+ * those, from any contract; classifyTransfer keeps USDC alone and re-checks the recipient, so this
+ * function is correct on any input.
+ */
+export async function handleTransfer(event: TransferEvent, context: Loader): Promise<void> {
+  const transfer = classifyTransfer({ token: event.srcAddress, ...event.params })
+  if (transfer.kind === 'elsewhere') return
+
+  const block = BigInt(event.block.number)
+  const totals = (await context.PaymentTotals.get(KPI_ID)) ?? emptyTotals(block)
+
+  if (transfer.kind === 'other-amount') {
+    context.PaymentTotals.set({ ...totals, otherTransfersIn: totals.otherTransfersIn + 1, lastBlock: block })
+    return
+  }
+
+  if (typeof event.transaction?.hash !== 'string') {
+    // envio delivers an empty transaction unless config.yaml selects the hash; fail by name, not by
+    // writing "undefined" into a payment id.
+    throw new Error('USDC Transfer without transaction.hash: config.yaml field_selection must list hash')
+  }
+  const txHash = lower(event.transaction.hash)
+  const id = `${txHash}-${event.logIndex}`
+  // The same log seen twice is one payment.
+  if ((await context.Payment.get(id)) !== undefined) return
+
+  context.Payment.set({
+    id,
+    payer: transfer.payer,
+    amountRaw: transfer.amountRaw,
+    outside: transfer.outside,
+    blockNumber: block,
+    blockTimestamp: BigInt(event.block.timestamp),
+    txHash,
+    logIndex: event.logIndex,
+  })
+
+  const payer = await context.Payer.get(transfer.payer)
+  context.Payer.set(
+    payer === undefined
+      ? { id: transfer.payer, outside: transfer.outside, paidChecks: 1, firstBlock: block, lastBlock: block }
+      : { ...payer, paidChecks: payer.paidChecks + 1, lastBlock: block },
+  )
+
+  if (!transfer.outside) {
+    context.PaymentTotals.set({ ...totals, ownPaidChecks: totals.ownPaidChecks + 1, lastBlock: block })
+    return
+  }
+  const revenueRaw = totals.revenueRaw + transfer.amountRaw
+  context.PaymentTotals.set({
+    ...totals,
+    // Distinct wallets, not payments: a wallet counts the first time it pays and never again.
+    outsideWalletsPaying: totals.outsideWalletsPaying + (payer === undefined ? 1 : 0),
+    paidChecks: totals.paidChecks + 1,
+    revenueRaw,
+    usdcRevenue: usdcFromRaw(revenueRaw),
+    lastBlock: block,
+  })
 }

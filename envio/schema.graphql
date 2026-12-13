@@ -107,3 +107,48 @@ type RegistryVerdict {
   lastBlock: BigInt!
   lastTx: String!
 }
+
+"One USDC transfer of exactly the check price into the payment address, kept whole: a paid check, or one of our own wallets paying. src/payments.ts decides which."
+type Payment {
+  "The transaction hash and the log index, lowercase: <txHash>-<logIndex>."
+  id: ID!
+  "The wallet the USDC came from, lowercase. Under x402 exact this is the wallet that signed the payment, not the facilitator that sent the transaction."
+  payer: String!
+  "Base units, 6 decimals. Always the check price, 100000."
+  amountRaw: BigInt!
+  "False when the payer is one of our own wallets (OWN_WALLETS in src/payments.ts)."
+  outside: Boolean!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  txHash: String!
+  logIndex: Int!
+}
+
+"One wallet that has paid for a check."
+type Payer {
+  "The wallet address, lowercase."
+  id: ID!
+  outside: Boolean!
+  paidChecks: Int!
+  firstBlock: BigInt!
+  lastBlock: BigInt!
+}
+
+"The paid-check KPI: one row, id kpi. Absent until the first transfer into the payment address."
+type PaymentTotals {
+  "Always kpi."
+  id: ID!
+  "Distinct outside wallets that paid exactly the check price. A wallet that pays twice counts once."
+  outsideWalletsPaying: Int!
+  "Checks paid by outside wallets."
+  paidChecks: Int!
+  "Outside revenue in base units, exact."
+  revenueRaw: BigInt!
+  "Outside revenue in USDC, computed from revenueRaw."
+  usdcRevenue: Float!
+  "Checks our own wallets paid, counted so the KPI reconciles with the chain. Never added to it."
+  ownPaidChecks: Int!
+  "Transfers into the payment address at any other amount. Not checks, and not in the KPI."
+  otherTransfersIn: Int!
+  lastBlock: BigInt!
+}

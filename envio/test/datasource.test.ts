@@ -81,14 +81,14 @@ describe('config.yaml carries the same rule', () => {
     expect(configText).toContain('for: ${ENVIO_RPC_FOR:-fallback}')
   })
 
-  it('indexes the three contracts on Monad, each address quoted', () => {
+  it('indexes the four contracts on Monad, each address quoted', () => {
     const config = parse(configText) as {
       name: string
       contracts: { name: string; handler: string; abi_file_path: string; events: { event: string }[] }[]
       networks: { id: number; start_block: number; contracts: { name: string; address: string }[] }[]
     }
     expect(config.name).toBe('proof-of-reason')
-    expect(config.contracts.map((c) => c.name)).toEqual(['ValidationRegistry', 'ReasonGate', 'KuruGate'])
+    expect(config.contracts.map((c) => c.name)).toEqual(['ValidationRegistry', 'ReasonGate', 'KuruGate', 'USDC'])
     for (const contract of config.contracts) {
       expect(contract.handler).toBe('src/EventHandlers.ts')
       expect(contract.abi_file_path).toBe(`./abis/${contract.name}.json`)
@@ -96,7 +96,7 @@ describe('config.yaml carries the same rule', () => {
     }
     const network = config.networks[0]!
     expect(network.id).toBe(143)
-    expect(network.contracts.map((c) => c.name)).toEqual(['ValidationRegistry', 'ReasonGate', 'KuruGate'])
+    expect(network.contracts.map((c) => c.name)).toEqual(['ValidationRegistry', 'ReasonGate', 'KuruGate', 'USDC'])
     // Quoted, so YAML reads each address as a string rather than as a hex integer, which envio
     // rejects. The values themselves change as the deployment lands, so this pins the shape, not
     // one deployment's addresses.
@@ -114,5 +114,6 @@ describe('config.yaml carries the same rule', () => {
     expect(events.ValidationRegistry).toEqual(['ValidationRequest', 'ValidationResponse'])
     expect(events.ReasonGate).toEqual(['Executed', 'ValidatorSet', 'AgentSet'])
     expect(events.KuruGate).toEqual(['Executed', 'ValidatorSet', 'AgentSet'])
+    expect(events.USDC).toEqual(['Transfer'])
   })
 })

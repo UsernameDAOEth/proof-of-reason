@@ -1,7 +1,8 @@
 # The verdict index and the agent page
 
-`envio/` indexes what the gates executed and what the validator recorded, on Monad. `envio/worker/`
-serves one page per agent from that index: server rendered, no JavaScript, one URL.
+`envio/` indexes what the gates executed and what the validator recorded, on Monad, and the paid
+checks: USDC transfers into the payment address ("The payments KPI", below). `envio/worker/` serves
+one page per agent from that index: server rendered, no JavaScript, one URL.
 
 Two sources, joined on the EIP-712 intent hash:
 
@@ -52,6 +53,73 @@ rate of 0.95 from four hundred is lying by arithmetic. The bound rises only with
 Samples are passes plus waits plus fails. Under **10 samples there is no number at all**: the status
 is `INSUFFICIENT_HISTORY` and the page says how far off it is.
 
+## The payments KPI
+
+The north-star number is **outside wallets paying for a check**: distinct wallets that sent exactly
+the check price, 0.10 USDC (100000 base units), to the payment address. x402's exact scheme settles
+with USDC's `transferWithAuthorization`, so a Transfer's `from` is the wallet that signed the payment,
+not the facilitator that sent the transaction. Counting `from` counts the payer.
+
+The rule lives in `envio/src/payments.ts`, and `envio/test/payments.test.ts` pins every value in it
+to what the worker charges: the asset and the price to `worker/src/config.ts`, the payment address to
+`worker/wrangler.toml`, the demo agent to `scripts/demo-check.ts`.
+
+- **Exactly the price, into the payment address, in USDC.** Any other amount is counted in
+  `otherTransfersIn` and left out of the KPI. Any other token is ignored.
+- **Our own wallets are kept and counted apart.** `OWN_WALLETS` names each one (today the demo agent
+  and the payment address itself). Their payments are stored as `Payment` rows with `outside` false
+  and counted in `ownPaidChecks`, never in the KPI. A wallet is listed only when it is known to be
+  ours, never because it cannot be classified; every unlisted wallet counts as outside. Adding one
+  changes history, so it takes a re-index, which is a fresh deploy.
+- **Distinct wallets, not payments.** A `Payer` row per wallet; `outsideWalletsPaying` rises only on
+  a wallet's first payment. `usdcRevenue` is computed from the exact `revenueRaw`, so three checks
+  read 0.3.
+- **Filtered at the source.** `src/EventHandlers.ts` registers `USDC.Transfer` as a wildcard filtered
+  on the indexed `to` topic, so HyperSync and the RPC return only Transfers into the payment address,
+  not every USDC transfer on Monad. Wildcard because envio 2.32's RPC source accepts an event filter
+  only on a single wildcard event: bound to the USDC address, the filter makes the RPC data source
+  refuse the whole partition, gates and registry included. A wildcard matches a Transfer into the
+  payment address from any token, so `classifyTransfer` keeps the one USDC contract alone.
+
+| Entity | What it holds |
+| --- | --- |
+| `Payment` | one per exact-price USDC transfer into the payment address, id `<txHash>-<logIndex>` |
+| `Payer` | one per paying wallet: `outside`, `paidChecks`, first and last block |
+| `PaymentTotals` | one row, id `kpi`: `outsideWalletsPaying`, `paidChecks`, `usdcRevenue`, `revenueRaw`, `ownPaidChecks`, `otherTransfersIn` |
+
+Query it from the indexer's GraphQL endpoint. Envio serves Hasura, so a row by id is `_by_pk`:
+
+```graphql
+query {
+  PaymentTotals_by_pk(id: "kpi") {
+    outsideWalletsPaying
+    paidChecks
+    usdcRevenue
+    ownPaidChecks
+    otherTransfersIn
+    lastBlock
+  }
+}
+```
+
+No row means no transfer into the payment address has been indexed yet: read it as 0. On chain as of
+2026-12-12 there are seven such transfers, all from the demo agent (the first paid check on 25 Sep,
+the 29 Sep rehearsal, the demo takes), so the expected answer is `0`, `0`, `0`, with
+`ownPaidChecks` 7. The seven are the fixture in `test/payments.test.ts`.
+
+This proves the KPI through GraphQL. It is not a Dune query: a dashboard that asks for a Dune query
+URL is not served by it.
+
+### Transaction hashes
+
+envio delivers `event.transaction` empty unless `config.yaml` selects fields, so `field_selection`
+lists `hash` for every event. The handlers record it (`Payment.txHash` and its id,
+`Verdict.lastTx`, `RegistryVerdict.lastTx`). Without it the first registry response fails to insert:
+run over blocks 107991600 to 107991700, main as of `b51fc70` stops with `null value in column
+"lastTx" of relation "RegistryVerdict" violates not-null constraint`. With it, the same window
+indexes the first paid check, its PASS verdict (`source` both, `lastTx` set) and the gate's
+execution.
+
 ## Data source
 
 `envio/config.yaml` reads two variables, and `envio/src/datasource.ts` is the same rule in code, with
@@ -70,18 +138,25 @@ state at a past block, so any Monad RPC serves a `sync` run; Monad has no separa
 so a full `sync` through it is slow.
 
 Envio interpolates `${...}` in `config.yaml` at parse time and **fails when `ENVIO_RPC_URL` is not
-set at all**, even for a HyperSync run. So export it, empty or not, before any `envio` command:
+set at all**, even for a HyperSync run, and envio 2.32.12 also refuses it empty (`networks[0]: data
+did not match any variant of untagged enum NetworkRpc`). So the first row of the table is the
+resolver's rule, not a config envio will parse: export a real URL before any `envio` command:
 
 ```sh
 export ENVIO_RPC_URL=https://rpc.monad.xyz   # or any other Monad RPC
 ```
+
+HyperSync serves nothing without an API token: a run with none is rate limited at 0 requests. Set
+`ENVIO_API_TOKEN` (app.envio.dev/api-tokens) for a local run. rpc.monad.xyz answers a 100-block
+`eth_getLogs` and refuses a 1,000-block one (`block range too large`), so `ENVIO_RPC_FOR=sync` over
+the whole history is not practical through it.
 
 ## Run it locally
 
 ```sh
 cd envio
 pnpm install
-pnpm test                                    # 47 tests, no codegen, no database, no network
+pnpm test                                    # 63 tests, no codegen, no database, no network
 ENVIO_RPC_URL=https://rpc.monad.xyz pnpm codegen
 pnpm dev                                     # needs Docker: Postgres plus Hasura
 ```
@@ -98,6 +173,17 @@ open http://localhost:8787/agents/<gate address>
 Addresses in `config.yaml` are placeholders (`0x0000...0000`) until the runbook fills them in: the
 registry from step 6a, the gate from step 5, the KuruGate when it is deployed. Quote them: unquoted
 `0x...` is parsed as a YAML integer and envio rejects it.
+
+`envio/abis/USDC.json` is OpenZeppelin's `IERC20` from the pinned submodule, through `forge inspect`;
+only its `Transfer` event is read. `forge inspect` does not take a library path inside `contracts/`,
+so it runs in a throwaway project. From the repository root:
+
+```sh
+T=$(mktemp -d) && mkdir "$T/src" \
+  && cp contracts/lib/openzeppelin-contracts/contracts/token/ERC20/IERC20.sol "$T/src/" \
+  && printf '[profile.default]\nsolc_version = "0.8.30"\n' > "$T/foundry.toml" \
+  && (cd "$T" && forge inspect src/IERC20.sol:IERC20 abi --json) > envio/abis/USDC.json
+```
 
 ### Codegen and the workspace
 
