@@ -1,0 +1,3 @@
+# The docs live on GitBook's free plan. 302, not 301, so moving them later changes this file only.
+/docs https://djzsx.gitbook.io/proof-of-reason 302
+/docs/* https://djzsx.gitbook.io/proof-of-reason/:splat 302

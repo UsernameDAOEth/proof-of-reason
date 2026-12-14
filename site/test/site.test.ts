@@ -8,6 +8,7 @@ const publicDir = join(siteDir, 'public')
 const html = readFileSync(join(publicDir, 'index.html'), 'utf8')
 const css = readFileSync(join(publicDir, 'style.css'), 'utf8')
 const favicon = readFileSync(join(publicDir, 'favicon.svg'), 'utf8')
+const redirects = readFileSync(join(publicDir, '_redirects'), 'utf8')
 const wrangler = readFileSync(join(siteDir, 'wrangler.toml'), 'utf8')
 const siteDoc = readFileSync(join(siteDir, '..', 'docs', 'SITE.md'), 'utf8')
 
@@ -31,6 +32,13 @@ const FIRST = {
   executionTx: '0xfcc50dadc9635a268ab55c5065ad7d4226b4d222180280e604f6834d72e6d3af',
   block: '107991649',
 } as const
+
+/**
+ * The docs: the GitBook site "Proof of Reason", organization hostname djzsx, site basename
+ * proof-of-reason. A published site on that organization answers 200 at this form; the form with a
+ * trailing slash answers 308 to it.
+ */
+const DOCS_URL = 'https://djzsx.gitbook.io/proof-of-reason'
 
 /** The published receipt itself, when the video kit is checked out beside the site. */
 const receiptPath = join(siteDir, '..', 'vid', 'receipts', 'pass.json')
@@ -452,6 +460,36 @@ describe('the pre-registration block quotes the file it names', () => {
   })
 })
 
+describe('the docs button and /docs', () => {
+  const header = html.slice(html.indexOf('<header class="site">'), html.indexOf('</header>'))
+
+  it('ends the header list with a Docs button that goes to /docs', () => {
+    expect(header).toContain('<a href="#developers">Developers</a> <a class="docs" href="/docs">Docs</a></nav>')
+    // The list leaves the page once now, so it is labelled for the site, not for this page.
+    expect(header).toContain('<nav aria-label="Site">')
+    expect(header).not.toContain('On this page')
+    // Bordered like a button, and its hover keeps the word readable on the green fill.
+    expect(css).toContain('header.site nav a.docs {')
+    expect(css).toContain('header.site nav a.docs:hover,')
+  })
+
+  it('links /docs again under For developers, saying what the docs cover', () => {
+    const developers = html.slice(html.indexOf(DEVELOPER_LINE), html.indexOf('<h2>Doctrine</h2>'))
+    expect(developers).toContain(
+      '<p>The docs cover how it works, how to integrate, how to verify a receipt yourself, the contracts and the API, and the known limits: <a href="/docs">proofofreason.com/docs</a>.</p>',
+    )
+  })
+
+  it('sends /docs and every path under it to the published docs, with a temporary redirect', () => {
+    const rules = redirects.split('\n').filter((line) => line.trim() !== '' && !line.startsWith('#'))
+    expect(rules).toEqual([`/docs ${DOCS_URL} 302`, `/docs/* ${DOCS_URL}/:splat 302`])
+    // The page names /docs only. The GitBook address is written once, in the redirect file.
+    expect(html.match(/href="\/docs"/g)).toHaveLength(2)
+    expect(html).not.toContain('gitbook')
+    expect(siteDoc).toContain(DOCS_URL)
+  })
+})
+
 describe('brand law', () => {
   it('copies the djzs.ai tokens, with the source named', () => {
     expect(css).toContain('https://djzs.ai/style.css')
@@ -530,8 +568,8 @@ describe('weight', () => {
     const total = files.reduce((sum, file) => sum + statSync(file).size, 0)
     const report = files.map((file) => `${file.split('/').pop()} ${statSync(file).size}`).join(', ')
     expect(total, `total ${total} bytes: ${report}`).toBeLessThan(30 * 1024)
-    // One page, one stylesheet, one icon: nothing else is being shipped.
-    expect(files.map((file) => file.split('/').pop()).sort()).toEqual(['favicon.svg', 'index.html', 'style.css'])
+    // One page, one stylesheet, one icon, and the redirect file the asset server reads but never serves.
+    expect(files.map((file) => file.split('/').pop()).sort()).toEqual(['_redirects', 'favicon.svg', 'index.html', 'style.css'])
   })
 })
 

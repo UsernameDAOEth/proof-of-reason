@@ -146,6 +146,18 @@ header.site nav a:focus {
   color: var(--canvas);
 }
 
+/* The one item in the list that leaves the page: the docs, set as a button. */
+header.site nav a.docs {
+  color: var(--link);
+  border: 1px solid var(--link);
+  padding: 0.1rem 0.6rem;
+}
+
+header.site nav a.docs:hover,
+header.site nav a.docs:focus {
+  color: var(--canvas);
+}
+
 /* The one line with no body under it is the claim of the page: set it as a statement. */
 #witness h2 {
   font-size: clamp(1.15rem, 3.2vw, 1.6rem);
