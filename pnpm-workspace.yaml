@@ -14,9 +14,15 @@ allowBuilds:
   rescript: true
   workerd: true
 # Security: Dependabot alerts on transitive deps, patched within the same major.
-# undici via wrangler > miniflare (pins 7.29.0); ws via envio > viem@2.21.0 (pins 8.17.1);
-# fast-uri via worker > @x402/hono > @x402/extensions > ajv (pins 3.1.8).
+# undici 7.x if anything still asks for it (wrangler 4.173 itself is on undici 8); ws via
+# envio > viem@2.21.0 (pins 8.17.1); fast-uri via worker > @x402/hono > @x402/extensions > ajv
+# (pins 3.1.8); vite and source-map-js via vitest > vite > postcss (2026-12-15 alerts).
+# abitype 1.0.5 (envio > viem@2.21.0) lists zod 3 only as an optional peer for abitype/zod,
+# which nothing here imports, so it is dropped (a fresh resolution leaves it out too).
 overrides:
-  "undici@>=7.0.0 <7.29.1": 7.29.1
+  "undici@>=7.0.0 <7.30.5": 7.30.5
   "ws@>=8.0.0 <8.23.1": 8.23.1
   "fast-uri@>=3.0.0 <3.1.9": 3.1.9
+  "vite@>=8.0.0 <8.3.5": 8.3.5
+  "source-map-js@>=1.0.0 <1.3.0": 1.3.0
+  "abitype@1.0.5>zod": "-"
