@@ -74,3 +74,20 @@ Disclosed because it favours the hypothesis: docs/SHADOW.md counted every locate
 Reason: Amendment 1 says a mistake in shadow/AGENTS.md is fixed by a new row that counts from its own listing time. For a wallet and chain already listed, such a row would move the agent's listing time, so it could drop actions already counted, or bar the agent, after its actions are known. Written before any agent was listed in shadow/AGENTS.md and before any record was added to shadow/records.
 
 When a wallet and chain appear in more than one row of shadow/AGENTS.md, the earliest of those rows decides which of the agent's actions count and whether the agent was audited before its listing. A later row for the same wallet and chain changes only the agent's name, type, or where it explains its actions, and every read lists each such correction. A row for a wallet and chain not listed before is a new agent and counts from its own listing time. This removes a choice from whoever keeps the list; it favours neither outcome.
+
+## Amendment 3 (2026-12-15): the three reads, recorded
+Reason: Disclosure requires results at each gate date. The reads due 2026-10-13 and 2026-11-03 were not published on those dates; they are published late, with the fit gate read, and all three are recorded here. This amendment changes no rule above.
+
+2026-10-13, first read of A1 and A2.
+A1: no read. No agent was listed in shadow/AGENTS.md, so no action could count: 0 counted.
+A2: no read. The test was not run: 0 of the 20 discovery calls were held.
+
+2026-11-03, A3 read.
+A3: no read. The test was not run: no allocator, curator, insurer, or listing platform was asked, so there are 0 written commitments. With no asks, this is neither a pass nor a kill.
+
+2026-12-15, fit gate: miss.
+A1: no read. No branch has ever had an agent row in shadow/AGENTS.md or a record in shadow/records; shadow/LEDGER.md reads 0 counted.
+Paid pilots: 0 of 2. No pilot was invoiced by DJZS AI, LLC, on or off chain. Seven USDC transfers, each the 0.10 check price, reached the payment address 0xA6Ad9B6e390979c8e4BA9c7Eb7cFd701dE1F9275 on chain 143 between 2026-09-25 and 2026-09-30 UTC (blocks 107991656 to 109193845), all from the demo agent 0x876a294ab4d313798ea44ffdcec37ea741d792af, a wallet DJ controls.
+Written requirer: none.
+Under Gates, the miss means no hosted validator is built and the code stays open source as consulting collateral. docs/INTEGRATE.md has called that validator a hosted multi-tenant validator since 2026-09-29. The validator at api.proofofreason.com is bound to one gate and one vault and is not it.
+A pilot or requirer that arrives after this date is recorded in a later amendment and does not change this read.
